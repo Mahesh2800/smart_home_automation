@@ -108,9 +108,7 @@ class _AuthWrapperState extends State<AuthWrapper> {
   }
 
   Future<void> _initForUser(String uid) async {
-    // Reset so loadFromFirestore always re-reads from Firestore fresh
     AppStore.instance.homeId = null;
-
     await AppStore.instance.loadFromFirestore();
     if (!mounted || _navigated) return;
 
@@ -119,6 +117,11 @@ class _AuthWrapperState extends State<AuthWrapper> {
       _go('/home-setup');
       return;
     }
+
+    // When owner removes this user, navigate to home-setup in real time
+    AppStore.instance.setOnRemovedFromHome(() {
+      if (mounted) Navigator.pushNamedAndRemoveUntil(context, '/home-setup', (_) => false);
+    });
 
     _go('/home');
   }

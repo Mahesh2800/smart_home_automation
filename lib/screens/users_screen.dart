@@ -70,7 +70,6 @@ class _UsersScreenState extends State<UsersScreen> {
     return local.isEmpty ? 'User' : local[0].toUpperCase() + local.substring(1);
   }
 
-  // ── Ask device permissions then generate invite QR ─────────────────────
   Future<void> _showInviteQR() async {
     final homeId = _store.homeId;
     if (homeId == null) {
@@ -79,15 +78,17 @@ class _UsersScreenState extends State<UsersScreen> {
       return;
     }
 
-    // Step 1: Ask which devices the new member can access
     final channels = _store.channels.value;
-    if (channels.isEmpty) {
-      // No devices yet — skip permission step, give full access
-      await _generateAndShowQR(homeId, null);
+    final scenes = _store.scenes.value;
+    final hasDevices = channels.any((ch) => ch.devices.isNotEmpty);
+    final hasScenes = scenes.isNotEmpty;
+
+    if (!hasDevices && !hasScenes) {
+      await _generateAndShowQR(homeId, null, null);
       return;
     }
 
-    // Build device list for selection
+    // Build device list
     final allDeviceKeys = <String>[];
     final allDeviceLabels = <String>[];
     for (final ch in channels) {
@@ -97,13 +98,9 @@ class _UsersScreenState extends State<UsersScreen> {
       }
     }
 
-    if (allDeviceKeys.isEmpty) {
-      await _generateAndShowQR(homeId, null);
-      return;
-    }
+    final deviceSelected = List<bool>.filled(allDeviceKeys.length, true);
+    final sceneSelected = List<bool>.filled(scenes.length, true);
 
-    // Show permission picker dialog
-    final selected = List<bool>.filled(allDeviceKeys.length, true);
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (ctx) => StatefulBuilder(
@@ -112,52 +109,82 @@ class _UsersScreenState extends State<UsersScreen> {
           title: const Row(children: [
             Icon(Icons.security, color: AppColors.primary, size: 20),
             SizedBox(width: 8),
-            Text('Device Permissions',
+            Text('Set Permissions',
                 style: TextStyle(color: AppColors.primaryDark,
                     fontSize: 16, fontWeight: FontWeight.w700)),
           ]),
           content: SizedBox(
             width: double.maxFinite,
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                const Text('Choose which devices this member can control:',
-                    style: TextStyle(color: AppColors.textLight, fontSize: 12)),
-                const SizedBox(height: 8),
-                ConstrainedBox(
-                  constraints: const BoxConstraints(maxHeight: 280),
-                  child: ListView.builder(
-                    shrinkWrap: true,
-                    itemCount: allDeviceKeys.length,
-                    itemBuilder: (_, i) => CheckboxListTile(
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  if (hasDevices) ...[
+                    const Text('Devices', style: TextStyle(
+                        color: AppColors.primaryDark, fontSize: 13,
+                        fontWeight: FontWeight.w700)),
+                    const SizedBox(height: 4),
+                    ...List.generate(allDeviceKeys.length, (i) => CheckboxListTile(
                       dense: true,
                       contentPadding: EdgeInsets.zero,
                       activeColor: AppColors.primary,
                       title: Text(allDeviceLabels[i],
                           style: const TextStyle(
                               color: AppColors.primaryDark, fontSize: 13)),
-                      value: selected[i],
-                      onChanged: (v) => setS(() => selected[i] = v ?? true),
-                    ),
-                  ),
-                ),
-                const SizedBox(height: 4),
-                Row(children: [
-                  TextButton(
-                    onPressed: () => setS(() {
-                      for (var i = 0; i < selected.length; i++) selected[i] = true;
-                    }),
-                    child: const Text('All', style: TextStyle(fontSize: 12)),
-                  ),
-                  TextButton(
-                    onPressed: () => setS(() {
-                      for (var i = 0; i < selected.length; i++) selected[i] = false;
-                    }),
-                    child: const Text('None', style: TextStyle(fontSize: 12)),
-                  ),
-                ]),
-              ],
+                      value: deviceSelected[i],
+                      onChanged: (v) => setS(() => deviceSelected[i] = v ?? true),
+                    )),
+                    Row(children: [
+                      TextButton(
+                        onPressed: () => setS(() {
+                          for (var i = 0; i < deviceSelected.length; i++) deviceSelected[i] = true;
+                        }),
+                        child: const Text('All', style: TextStyle(fontSize: 11)),
+                      ),
+                      TextButton(
+                        onPressed: () => setS(() {
+                          for (var i = 0; i < deviceSelected.length; i++) deviceSelected[i] = false;
+                        }),
+                        child: const Text('None', style: TextStyle(fontSize: 11)),
+                      ),
+                    ]),
+                  ],
+                  if (hasScenes) ...[
+                    const SizedBox(height: 8),
+                    const Text('Scenes', style: TextStyle(
+                        color: AppColors.primaryDark, fontSize: 13,
+                        fontWeight: FontWeight.w700)),
+                    const SizedBox(height: 4),
+                    ...List.generate(scenes.length, (i) => CheckboxListTile(
+                      dense: true,
+                      contentPadding: EdgeInsets.zero,
+                      activeColor: AppColors.primary,
+                      secondary: const Icon(Icons.nightlight_round,
+                          color: AppColors.primaryMid, size: 18),
+                      title: Text(scenes[i].name,
+                          style: const TextStyle(
+                              color: AppColors.primaryDark, fontSize: 13)),
+                      value: sceneSelected[i],
+                      onChanged: (v) => setS(() => sceneSelected[i] = v ?? true),
+                    )),
+                    Row(children: [
+                      TextButton(
+                        onPressed: () => setS(() {
+                          for (var i = 0; i < sceneSelected.length; i++) sceneSelected[i] = true;
+                        }),
+                        child: const Text('All', style: TextStyle(fontSize: 11)),
+                      ),
+                      TextButton(
+                        onPressed: () => setS(() {
+                          for (var i = 0; i < sceneSelected.length; i++) sceneSelected[i] = false;
+                        }),
+                        child: const Text('None', style: TextStyle(fontSize: 11)),
+                      ),
+                    ]),
+                  ],
+                ],
+              ),
             ),
           ),
           actions: [
@@ -177,16 +204,20 @@ class _UsersScreenState extends State<UsersScreen> {
 
     if (confirmed != true || !mounted) return;
 
-    // Build allowed keys list (null = full access if all selected)
-    final allSelected = selected.every((v) => v);
-    final allowedKeys = allSelected
+    final allDevicesSelected = deviceSelected.every((v) => v);
+    final allowedKeys = allDevicesSelected
         ? null
-        : [for (var i = 0; i < allDeviceKeys.length; i++) if (selected[i]) allDeviceKeys[i]];
+        : [for (var i = 0; i < allDeviceKeys.length; i++) if (deviceSelected[i]) allDeviceKeys[i]];
 
-    await _generateAndShowQR(homeId, allowedKeys);
+    final allScenesSelected = sceneSelected.every((v) => v);
+    final allowedSceneKeys = allScenesSelected
+        ? null
+        : [for (var i = 0; i < scenes.length; i++) if (sceneSelected[i]) scenes[i].name];
+
+    await _generateAndShowQR(homeId, allowedKeys, allowedSceneKeys);
   }
 
-  Future<void> _generateAndShowQR(String homeId, List<String>? allowedKeys) async {
+  Future<void> _generateAndShowQR(String homeId, List<String>? allowedKeys, List<String>? allowedSceneKeys) async {
     if (!mounted) return;
     showDialog<void>(
       context: context,
@@ -194,9 +225,8 @@ class _UsersScreenState extends State<UsersScreen> {
       builder: (_) => const Center(child: CircularProgressIndicator()),
     );
 
-    // Store permissions in Firestore keyed to the token so they apply on redeem
     final token = await FirestoreService.instance.createInviteToken(
-        homeId, allowedDeviceKeys: allowedKeys);
+        homeId, allowedDeviceKeys: allowedKeys, allowedSceneKeys: allowedSceneKeys);
     if (!mounted) return;
     Navigator.pop(context);
 
@@ -230,43 +260,59 @@ class _UsersScreenState extends State<UsersScreen> {
                 ),
               ]),
               const SizedBox(height: 8),
-              const Text(
-                'Ask the family member to scan this code in the app.',
+              const Text('Ask the family member to scan this code in the app.',
                 textAlign: TextAlign.center,
-                style: TextStyle(color: AppColors.textLight, fontSize: 12, height: 1.4),
-              ),
-              const SizedBox(height: 12),
-              if (allowedKeys != null)
+                style: TextStyle(color: AppColors.textLight, fontSize: 12, height: 1.4)),
+              const SizedBox(height: 10),
+              // Permission summary
+              Row(mainAxisAlignment: MainAxisAlignment.center, children: [
                 Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
                   decoration: BoxDecoration(
-                    color: AppColors.green.withOpacity(0.1),
+                    color: allowedKeys == null
+                        ? AppColors.primary.withOpacity(0.08)
+                        : AppColors.green.withOpacity(0.1),
                     borderRadius: BorderRadius.circular(8),
                   ),
                   child: Row(mainAxisSize: MainAxisSize.min, children: [
-                    const Icon(Icons.lock_outline, color: AppColors.green, size: 14),
-                    const SizedBox(width: 6),
-                    Text('Access to ${allowedKeys.length} device(s)',
-                        style: const TextStyle(color: AppColors.green,
-                            fontSize: 11, fontWeight: FontWeight.w600)),
-                  ]),
-                )
-              else
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-                  decoration: BoxDecoration(
-                    color: AppColors.primary.withOpacity(0.08),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: const Row(mainAxisSize: MainAxisSize.min, children: [
-                    Icon(Icons.lock_open, color: AppColors.primary, size: 14),
-                    SizedBox(width: 6),
-                    Text('Full access to all devices',
-                        style: TextStyle(color: AppColors.primary,
-                            fontSize: 11, fontWeight: FontWeight.w600)),
+                    Icon(allowedKeys == null ? Icons.lock_open : Icons.lock_outline,
+                        color: allowedKeys == null ? AppColors.primary : AppColors.green,
+                        size: 13),
+                    const SizedBox(width: 4),
+                    Text(
+                      allowedKeys == null
+                          ? 'All devices'
+                          : '${allowedKeys.length} device(s)',
+                      style: TextStyle(
+                          color: allowedKeys == null ? AppColors.primary : AppColors.green,
+                          fontSize: 11, fontWeight: FontWeight.w600)),
                   ]),
                 ),
-              const SizedBox(height: 16),
+                const SizedBox(width: 8),
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 5),
+                  decoration: BoxDecoration(
+                    color: allowedSceneKeys == null
+                        ? AppColors.primary.withOpacity(0.08)
+                        : AppColors.green.withOpacity(0.1),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    Icon(allowedSceneKeys == null ? Icons.nightlight_round : Icons.nightlight,
+                        color: allowedSceneKeys == null ? AppColors.primary : AppColors.green,
+                        size: 13),
+                    const SizedBox(width: 4),
+                    Text(
+                      allowedSceneKeys == null
+                          ? 'All scenes'
+                          : '${allowedSceneKeys.length} scene(s)',
+                      style: TextStyle(
+                          color: allowedSceneKeys == null ? AppColors.primary : AppColors.green,
+                          fontSize: 11, fontWeight: FontWeight.w600)),
+                  ]),
+                ),
+              ]),
+              const SizedBox(height: 14),
               Container(
                 padding: const EdgeInsets.all(12),
                 decoration: BoxDecoration(

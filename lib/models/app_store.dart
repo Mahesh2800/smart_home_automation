@@ -146,11 +146,16 @@ class AppStore {
   final ValueNotifier<Map<String, String>> homeNames = ValueNotifier({});
   // Allowed device keys for current user in active home (null = full access)
   List<String>? allowedDeviceKeys;
+  List<String>? allowedSceneKeys; // null = full access, [] = no scenes
 
-  // Check if current user can control a specific device
   bool isDeviceAllowed(String channelName, int deviceIndex) {
-    if (allowedDeviceKeys == null) return true; // owner = full access
+    if (allowedDeviceKeys == null) return true;
     return allowedDeviceKeys!.contains('$channelName|||$deviceIndex');
+  }
+
+  bool isSceneAllowed(String sceneName) {
+    if (allowedSceneKeys == null) return true; // full access
+    return allowedSceneKeys!.contains(sceneName);
   }
 
   // Returns channels filtered by permission — non-owners only see permitted devices
@@ -216,9 +221,11 @@ class AppStore {
           ? homeDoc.firstWhere((m) => m['isOwner'] == '1', orElse: () => {})['uid'] ?? ''
           : '';
       allowedDeviceKeys = await _fs.loadPermissions(homeId!, uid, ownerUid);
+      allowedSceneKeys  = await _fs.loadScenePermissions(homeId!, uid, ownerUid);
     }
     startScheduleChecker();
-    startMembersListener(); // real-time members updates
+    startMembersListener();
+    startPermissionsListener();
   }
 
   // Switch active home
@@ -229,7 +236,46 @@ class AppStore {
     members.value = [];
     allowedDeviceKeys = null;
     stopMembersListener();
+    stopPermissionsListener();
     await _loadActiveHome();
+  }
+
+  // Real-time permissions listener
+  StreamSubscription<dynamic>? _permissionsSubscription;
+
+  void startPermissionsListener() {
+    _permissionsSubscription?.cancel();
+    final uid = FirebaseAuth.instance.currentUser?.uid;
+    if (uid == null || homeId == null) return;
+    final listenHomeId = homeId!;
+
+    _permissionsSubscription = FirebaseFirestore.instance
+        .collection('homes')
+        .doc(listenHomeId)
+        .collection('permissions')
+        .doc(uid)
+        .snapshots()
+        .listen((snap) async {
+      if (!snap.exists) {
+        // No permissions doc = full access
+        allowedDeviceKeys = null;
+        debugPrint('Permissions updated: full access');
+        return;
+      }
+      final keys = List<String>.from(snap.data()?['allowedDeviceKeys'] ?? []);
+      allowedDeviceKeys = keys.isEmpty ? null : keys;
+      final sceneKeys = snap.data()?['allowedSceneKeys'];
+      allowedSceneKeys = sceneKeys == null ? null : List<String>.from(sceneKeys);
+      debugPrint('Permissions updated: devices=$allowedDeviceKeys scenes=$allowedSceneKeys');
+      channels.value = List.from(channels.value);
+    }, onError: (e) {
+      debugPrint('Permissions listener error: $e');
+    });
+  }
+
+  void stopPermissionsListener() {
+    _permissionsSubscription?.cancel();
+    _permissionsSubscription = null;
   }
 
   // Real-time members listener
@@ -239,15 +285,31 @@ class AppStore {
     _membersSubscription?.cancel();
     if (homeId == null) return;
     final listenHomeId = homeId!;
+    final currentUid = FirebaseAuth.instance.currentUser?.uid;
     _membersSubscription = FirebaseFirestore.instance
         .collection('homes')
         .doc(listenHomeId)
         .snapshots()
         .listen((snap) async {
-      if (!snap.exists) return;
+      // Home was deleted
+      if (!snap.exists) {
+        if (currentUid != null) {
+          _clearHomeState(listenHomeId);
+          _onRemovedFromHome?.call();
+        }
+        return;
+      }
       final data = snap.data()!;
       final uids = List<String>.from(data['members'] ?? []);
       final ownerUid = (data['ownerUid'] as String?) ?? '';
+
+      // Current user was removed from this home
+      if (currentUid != null && !uids.contains(currentUid)) {
+        _clearHomeState(listenHomeId);
+        _onRemovedFromHome?.call();
+        return;
+      }
+
       if (uids.isEmpty) {
         members.value = [];
         return;
@@ -272,9 +334,13 @@ class AppStore {
       members.value = results;
     }, onError: (e) {
       debugPrint('Members listener error: $e');
-      // On error keep whatever we have — don't clear
     });
   }
+
+  // Callback invoked when current user is removed from the home
+  VoidCallback? _onRemovedFromHome;
+  void setOnRemovedFromHome(VoidCallback cb) => _onRemovedFromHome = cb;
+  void clearOnRemovedFromHome() => _onRemovedFromHome = null;
 
   void stopMembersListener() {
     _membersSubscription?.cancel();
@@ -321,7 +387,7 @@ class AppStore {
   Future<void> removeMember(String memberUid) async {
     if (homeId == null) return;
     await _fs.removeMember(homeId!, memberUid);
-    members.value = members.value.where((m) => m.uid != memberUid).toList();
+    // listener will update members.value automatically
   }
 
   Future<void> startRealtime(String uid) async {
@@ -393,8 +459,10 @@ class AppStore {
       scenes.value = [];
       members.value = [];
       allowedDeviceKeys = null;
+      allowedSceneKeys = null;
       stopScheduleChecker();
       stopMembersListener();
+      stopPermissionsListener();
     }
   }
 
@@ -694,6 +762,11 @@ class AppStore {
   Future<void> toggleScene(int index) async {
     final list = List<SceneItem>.from(scenes.value);
     final scene = list[index];
+    // Check scene permission
+    if (!isSceneAllowed(scene.name)) {
+      debugPrint('Scene permission denied: ${scene.name}');
+      return;
+    }
     final newIsOn = !scene.isOn;
     list[index] = SceneItem(
       name: scene.name,

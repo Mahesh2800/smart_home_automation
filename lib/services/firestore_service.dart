@@ -29,7 +29,7 @@ class FirestoreService {
   // ══════════════════════════════════════════════════════════════════════════
 
   Future<String?> createInviteToken(String homeId,
-      {List<String>? allowedDeviceKeys}) async {
+      {List<String>? allowedDeviceKeys, List<String>? allowedSceneKeys}) async {
     final uid = _uid;
     debugPrint('createInviteToken: uid=$uid homeId=$homeId');
     if (uid == null) return null;
@@ -43,6 +43,7 @@ class FirestoreService {
             DateTime.now().add(const Duration(hours: 24))),
         'used':              false,
         'allowedDeviceKeys': allowedDeviceKeys,
+        'allowedSceneKeys':  allowedSceneKeys,
       });
       debugPrint('createInviteToken: success token=$token');
       return token;
@@ -108,6 +109,14 @@ class FirestoreService {
         final keys = List<String>.from(rawKeys as List);
         await _homeDoc(homeId).collection('permissions').doc(uid).set({
           'allowedDeviceKeys': keys,
+          'allowedSceneKeys':  data['allowedSceneKeys'],
+          'updatedAt': FieldValue.serverTimestamp(),
+        });
+      } else if (data['allowedSceneKeys'] != null) {
+        // No device restriction but scene restriction exists
+        await _homeDoc(homeId).collection('permissions').doc(uid).set({
+          'allowedDeviceKeys': null,
+          'allowedSceneKeys':  data['allowedSceneKeys'],
           'updatedAt': FieldValue.serverTimestamp(),
         });
       }
@@ -277,17 +286,22 @@ class FirestoreService {
 
   Future<void> removeMember(String homeId, String memberUid) async {
     try {
+      // Remove from home's members array
       await _homeDoc(homeId).update({
         'members': FieldValue.arrayRemove([memberUid]),
       });
-      // Clear homeId from user doc if it matches this home
-      final userDoc = await _db.collection('users').doc(memberUid).get();
-      final currentHomeId = userDoc.data()?['homeId'] as String?;
-      final update = <String, dynamic>{
-        'homeIds': FieldValue.arrayRemove([homeId]),
-      };
-      if (currentHomeId == homeId) update['homeId'] = FieldValue.delete();
-      await _db.collection('users').doc(memberUid).update(update);
+      // Only update the user's own doc if they are removing themselves
+      // (owner removing another member cannot write to that member's user doc)
+      final currentUid = _uid;
+      if (currentUid == memberUid) {
+        final userDoc = await _db.collection('users').doc(memberUid).get();
+        final currentHomeId = userDoc.data()?['homeId'] as String?;
+        final update = <String, dynamic>{
+          'homeIds': FieldValue.arrayRemove([homeId]),
+        };
+        if (currentHomeId == homeId) update['homeId'] = FieldValue.delete();
+        await _db.collection('users').doc(memberUid).update(update);
+      }
     } catch (e) {
       debugPrint('Error removing member: $e');
     }
@@ -331,10 +345,12 @@ class FirestoreService {
   }
 
   // Save permissions: deviceKeys the member is allowed to control
-  Future<void> savePermissions(String homeId, String memberUid, List<String> allowedDeviceKeys) async {
+  Future<void> savePermissions(String homeId, String memberUid,
+      List<String> allowedDeviceKeys, {List<String>? allowedSceneKeys}) async {
     try {
       await _homeDoc(homeId).collection('permissions').doc(memberUid).set({
         'allowedDeviceKeys': allowedDeviceKeys,
+        'allowedSceneKeys':  allowedSceneKeys,
         'updatedAt': FieldValue.serverTimestamp(),
       });
     } catch (e) {
@@ -342,19 +358,32 @@ class FirestoreService {
     }
   }
 
-  // Load permissions for a member — returns null if owner (full access)
-  // Returns null also if no permissions set yet (default = full access)
   Future<List<String>?> loadPermissions(String homeId, String memberUid, String ownerUid) async {
-    if (memberUid == ownerUid) return null; // owner has full access
+    if (memberUid == ownerUid) return null;
     try {
       final doc = await _homeDoc(homeId).collection('permissions').doc(memberUid).get();
-      if (!doc.exists) return null; // no permissions set yet = full access by default
+      if (!doc.exists) return null;
       final keys = List<String>.from(doc.data()?['allowedDeviceKeys'] ?? []);
-      if (keys.isEmpty) return null; // empty permissions = full access
+      if (keys.isEmpty) return null;
       return keys;
     } catch (e) {
       debugPrint('Error loading permissions: $e');
-      return null; // on error, default to full access
+      return null;
+    }
+  }
+
+  Future<List<String>?> loadScenePermissions(String homeId, String memberUid, String ownerUid) async {
+    if (memberUid == ownerUid) return null; // owner has full access
+    try {
+      final doc = await _homeDoc(homeId).collection('permissions').doc(memberUid).get();
+      if (!doc.exists) return null;
+      final data = doc.data();
+      if (data == null || !data.containsKey('allowedSceneKeys')) return null;
+      final keys = List<String>.from(data['allowedSceneKeys'] ?? []);
+      return keys; // empty list = no scenes allowed
+    } catch (e) {
+      debugPrint('Error loading scene permissions: $e');
+      return null;
     }
   }
 

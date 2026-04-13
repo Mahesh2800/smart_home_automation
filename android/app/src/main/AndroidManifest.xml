@@ -1,10 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!--
-  ──────────────────────────────────────────────────────────────
-  AndroidManifest.xml  –  BLE permissions for Migro IoT App
-  Place this file at:  android/app/src/main/AndroidManifest.xml
-  ──────────────────────────────────────────────────────────────
--->
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <!-- Internet -->
@@ -26,7 +20,6 @@
         android:maxSdkVersion="30"/>
 
     <!-- Location — required for BLE scan on ALL Android versions -->
-    <!-- ⚠️ Do NOT add maxSdkVersion here — permission_handler needs this unrestricted -->
     <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
     <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
 
@@ -36,7 +29,8 @@
     <application
         android:label="Apsis smart home"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher">
+        android:icon="@mipmap/ic_launcher"
+        android:enableOnBackInvokedCallback="true">
         <activity
             android:name=".MainActivity"
             android:exported="true"

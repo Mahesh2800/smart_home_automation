@@ -13,6 +13,7 @@ class _UserPermissionsScreenState extends State<UserPermissionsScreen> {
   final _store = AppStore.instance;
   final Map<String, bool> _channelEnabled = {};
   final Map<String, Map<int, bool>> _deviceEnabled = {};
+  final Map<String, bool> _sceneEnabled = {};
   final Set<String> _expandedChannels = {};
   bool _nameEditing = false;
   late TextEditingController _nameCtrl;
@@ -28,6 +29,9 @@ class _UserPermissionsScreenState extends State<UserPermissionsScreen> {
         _deviceEnabled[ch.name]![i] = false;
       }
     }
+    for (final sc in _store.scenes.value) {
+      _sceneEnabled[sc.name] = false;
+    }
     WidgetsBinding.instance.addPostFrameCallback((_) => _loadExistingPermissions());
   }
 
@@ -39,18 +43,30 @@ class _UserPermissionsScreenState extends State<UserPermissionsScreen> {
     final homeMembers = await FirestoreService.instance.getHomeMembers(homeId);
     final ownerUid = homeMembers.firstWhere(
         (m) => m['isOwner'] == '1', orElse: () => {})['uid'] ?? '';
+
     final allowed = await FirestoreService.instance.loadPermissions(homeId, member.uid, ownerUid);
-    if (allowed == null || !mounted) return; // null = owner, full access
+    final allowedScenes = await FirestoreService.instance.loadScenePermissions(homeId, member.uid, ownerUid);
+    if (!mounted) return;
+
     setState(() {
-      for (final key in allowed) {
-        final parts = key.split('|||');
-        if (parts.length != 2) continue;
-        final chName = parts[0];
-        final devIdx = int.tryParse(parts[1]);
-        if (devIdx == null) continue;
-        _channelEnabled[chName] = true;
-        _deviceEnabled[chName] ??= {};
-        _deviceEnabled[chName]![devIdx] = true;
+      // Device permissions
+      if (allowed != null) {
+        for (final key in allowed) {
+          final parts = key.split('|||');
+          if (parts.length != 2) continue;
+          final chName = parts[0];
+          final devIdx = int.tryParse(parts[1]);
+          if (devIdx == null) continue;
+          _channelEnabled[chName] = true;
+          _deviceEnabled[chName] ??= {};
+          _deviceEnabled[chName]![devIdx] = true;
+        }
+      }
+      // Scene permissions
+      if (allowedScenes != null) {
+        for (final name in allowedScenes) {
+          _sceneEnabled[name] = true;
+        }
       }
     });
   }
@@ -194,6 +210,50 @@ class _UserPermissionsScreenState extends State<UserPermissionsScreen> {
 
                         // ── Channels list
                         ...channels.map((ch) => _channelPermissionRow(ch, channels.indexOf(ch))),
+
+                        // ── Scenes section
+                        if (_store.scenes.value.isNotEmpty) ...[
+                          const SizedBox(height: 20),
+                          const Align(
+                            alignment: Alignment.centerLeft,
+                            child: Row(children: [
+                              Icon(Icons.nightlight_round, color: AppColors.primaryDark, size: 16),
+                              SizedBox(width: 6),
+                              Text('Scenes', style: TextStyle(
+                                  color: AppColors.primaryDark, fontSize: 15,
+                                  fontWeight: FontWeight.w700)),
+                            ]),
+                          ),
+                          const SizedBox(height: 4),
+                          const Align(
+                            alignment: Alignment.centerLeft,
+                            child: Text('Allow member to activate these scenes',
+                                style: TextStyle(color: AppColors.textLight,
+                                    fontSize: 12, fontStyle: FontStyle.italic)),
+                          ),
+                          const SizedBox(height: 10),
+                          ..._store.scenes.value.map((sc) => Container(
+                            margin: const EdgeInsets.only(bottom: 8),
+                            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+                            decoration: BoxDecoration(
+                              color: const Color(0xFFECEBFF),
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Row(children: [
+                              const Icon(Icons.nightlight_round,
+                                  color: AppColors.primaryMid, size: 18),
+                              const SizedBox(width: 8),
+                              Expanded(child: Text(sc.name, style: const TextStyle(
+                                  color: AppColors.primaryMid, fontSize: 14,
+                                  fontWeight: FontWeight.w600))),
+                              Switch(
+                                value: _sceneEnabled[sc.name] ?? false,
+                                onChanged: (v) => setState(() => _sceneEnabled[sc.name] = v),
+                                activeColor: AppColors.primaryDark,
+                              ),
+                            ]),
+                          )),
+                        ],
                       ],
                     ),
                   ),
@@ -289,19 +349,31 @@ class _UserPermissionsScreenState extends State<UserPermissionsScreen> {
   }
 
   void _showCloneDialog() {
-    final otherMembers = _store.members.value.where((m) => m.name != _nameCtrl.text).toList();
-    String? selected;
+    final currentMember = ModalRoute.of(context)?.settings.arguments as MemberItem?;
+    final otherMembers = _store.members.value
+        .where((m) => m.uid != currentMember?.uid && !m.isOwner)
+        .toList();
+
+    if (otherMembers.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('No other members to clone from.')));
+      return;
+    }
+
+    MemberItem? selected;
 
     showDialog(
       context: context,
       builder: (_) => StatefulBuilder(
         builder: (ctx, setDState) => AlertDialog(
+          shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(20)),
           title: Row(
             children: [
-              const Text('Clone permission from...', style: TextStyle(color: AppColors.primaryDark, fontSize: 15, fontWeight: FontWeight.w700)),
+              const Text('Clone from...', style: TextStyle(
+                  color: AppColors.primaryDark, fontSize: 15, fontWeight: FontWeight.w700)),
               const Spacer(),
               IconButton(
-                icon: const Icon(Icons.close, color: AppColors.red, size: 20),
+                icon: const Icon(Icons.close, color: AppColors.textLight, size: 20),
                 onPressed: () => Navigator.pop(ctx),
               ),
             ],
@@ -309,22 +381,25 @@ class _UserPermissionsScreenState extends State<UserPermissionsScreen> {
           content: Column(
             mainAxisSize: MainAxisSize.min,
             children: [
-              ...otherMembers.map((m) => RadioListTile<String>(
-                value: m.name,
+              const Text('Copy permissions from another member',
+                  style: TextStyle(color: AppColors.textLight, fontSize: 12)),
+              const SizedBox(height: 8),
+              ...otherMembers.map((m) => RadioListTile<MemberItem>(
+                value: m,
                 groupValue: selected,
                 onChanged: (v) => setDState(() => selected = v),
-                title: Text(m.name, style: const TextStyle(color: AppColors.primaryDark, fontSize: 14)),
+                title: Text(m.name, style: const TextStyle(
+                    color: AppColors.primaryDark, fontSize: 14)),
                 activeColor: AppColors.primary,
                 dense: true,
               )),
               const SizedBox(height: 12),
               GradientButton(
-                text: 'Save',
-                onPressed: () {
+                text: 'Clone',
+                onPressed: () async {
+                  if (selected == null) return;
                   Navigator.pop(ctx);
-                  if (selected != null) {
-                    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Cloned permissions from $selected')));
-                  }
+                  await _applyClone(selected!);
                 },
                 height: 46,
               ),
@@ -335,13 +410,70 @@ class _UserPermissionsScreenState extends State<UserPermissionsScreen> {
     );
   }
 
+  Future<void> _applyClone(MemberItem fromMember) async {
+    final homeId = _store.homeId;
+    if (homeId == null) return;
+    final homeMembers = await FirestoreService.instance.getHomeMembers(homeId);
+    final ownerUid = homeMembers.firstWhere(
+        (m) => m['isOwner'] == '1', orElse: () => {})['uid'] ?? '';
+    final allowed = await FirestoreService.instance.loadPermissions(homeId, fromMember.uid, ownerUid);
+    final allowedScenes = await FirestoreService.instance.loadScenePermissions(homeId, fromMember.uid, ownerUid);
+    if (!mounted) return;
+
+    setState(() {
+      // Reset all
+      for (final ch in _store.channels.value) {
+        _channelEnabled[ch.name] = false;
+        for (int i = 0; i < ch.devices.length; i++) {
+          _deviceEnabled[ch.name]![i] = false;
+        }
+      }
+      for (final sc in _store.scenes.value) {
+        _sceneEnabled[sc.name] = false;
+      }
+
+      if (allowed == null) {
+        for (final ch in _store.channels.value) {
+          _channelEnabled[ch.name] = true;
+          for (int i = 0; i < ch.devices.length; i++) {
+            _deviceEnabled[ch.name]![i] = true;
+          }
+        }
+      } else {
+        for (final key in allowed) {
+          final parts = key.split('|||');
+          if (parts.length != 2) continue;
+          final chName = parts[0];
+          final devIdx = int.tryParse(parts[1]);
+          if (devIdx == null) continue;
+          _channelEnabled[chName] = true;
+          _deviceEnabled[chName] ??= {};
+          _deviceEnabled[chName]![devIdx] = true;
+        }
+      }
+
+      if (allowedScenes == null) {
+        for (final sc in _store.scenes.value) {
+          _sceneEnabled[sc.name] = true;
+        }
+      } else {
+        for (final name in allowedScenes) {
+          _sceneEnabled[name] = true;
+        }
+      }
+    });
+
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+        content: Text('Cloned permissions from ${fromMember.name}'),
+        backgroundColor: AppColors.green));
+  }
+
   void _save() async {
     final member = ModalRoute.of(context)?.settings.arguments as MemberItem?;
     if (member == null) return;
     final homeId = _store.homeId;
     if (homeId == null) return;
 
-    // Build list of allowed device keys
     final allowedKeys = <String>[];
     for (final ch in _store.channels.value) {
       final chEnabled = _channelEnabled[ch.name] ?? false;
@@ -352,10 +484,18 @@ class _UserPermissionsScreenState extends State<UserPermissionsScreen> {
       }
     }
 
-    await FirestoreService.instance.savePermissions(homeId, member.uid, allowedKeys);
+    final allowedSceneKeys = _store.scenes.value
+        .where((sc) => _sceneEnabled[sc.name] == true)
+        .map((sc) => sc.name)
+        .toList();
+
+    await FirestoreService.instance.savePermissions(
+        homeId, member.uid, allowedKeys,
+        allowedSceneKeys: allowedSceneKeys);
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Permissions saved'), backgroundColor: AppColors.green));
+        const SnackBar(content: Text('Permissions saved'),
+            backgroundColor: AppColors.green));
     Navigator.pop(context);
   }
 
