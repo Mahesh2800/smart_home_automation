@@ -161,7 +161,7 @@ class _MyChannelsScreenState extends State<MyChannelsScreen> {
                       channel: channels[i],
                       index: i,
                       isOwner: _store.allowedDeviceKeys == null,
-                      onToggle: () => _store.toggleChannel(i),
+                      onToggle: () => _store.toggleChannelByName(channels[i].name),
                       onManage: () => _showActions(context, channels[i]),
                       onLongPress: () => _showActions(context, channels[i]),
                     ),

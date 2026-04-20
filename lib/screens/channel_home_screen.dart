@@ -290,7 +290,14 @@ class _ChannelHomeScreenState extends State<ChannelHomeScreen> {
                         device: e.value,
                         channelName: ch?.name ?? _channelName,
                         isOwner: _store.allowedDeviceKeys == null,
-                        onToggle: () { _store.toggleDevice(ch?.name ?? _channelName, e.key); setState(() {}); },
+                        onToggle: () {
+                          final trueIdx = _store.originalDeviceIndex(
+                            ch?.name ?? _channelName, e.value);
+                          if (trueIdx != -1) {
+                            _store.toggleDevice(ch?.name ?? _channelName, trueIdx);
+                          }
+                          setState(() {});
+                        },
                         onDelete: () async {
                           await _store.deleteDevice(ch?.name ?? _channelName, e.value);
                           setState(() {});

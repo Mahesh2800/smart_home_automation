@@ -363,9 +363,11 @@ class FirestoreService {
     try {
       final doc = await _homeDoc(homeId).collection('permissions').doc(memberUid).get();
       if (!doc.exists) return null;
-      final keys = List<String>.from(doc.data()?['allowedDeviceKeys'] ?? []);
-      if (keys.isEmpty) return null;
-      return keys;
+      final data = doc.data();
+      // null field = full access, empty list = no devices allowed
+      if (data == null || !data.containsKey('allowedDeviceKeys')) return null;
+      if (data['allowedDeviceKeys'] == null) return null;
+      return List<String>.from(data['allowedDeviceKeys'] as List);
     } catch (e) {
       debugPrint('Error loading permissions: $e');
       return null;
@@ -423,6 +425,43 @@ class FirestoreService {
       });
     } catch (e) {
       debugPrint('Error registering device: $e');
+    }
+  }
+
+  // Register device with its channel name so MAC → channel lookup works
+  Future<void> registerDeviceWithChannel(
+      String homeId, String mac, String channelName) async {
+    final uid = _uid;
+    if (uid == null) return;
+    try {
+      final normalizedMac = mac.toUpperCase().replaceAll('-', ':');
+      await _homeDoc(homeId)
+          .collection('registeredDevices')
+          .doc(normalizedMac.replaceAll(':', '_'))
+          .set({
+        'mac':          normalizedMac,
+        'channelName':  channelName,
+        'homeId':       homeId,
+        'ownerUid':     uid,
+        'registeredAt': FieldValue.serverTimestamp(),
+      });
+    } catch (e) {
+      debugPrint('Error registering device with channel: $e');
+    }
+  }
+
+  // Look up which channel a MAC address belongs to
+  Future<String?> getChannelNameForMac(String homeId, String mac) async {
+    try {
+      final normalizedMac = mac.toUpperCase().replaceAll('-', ':');
+      final doc = await _homeDoc(homeId)
+          .collection('registeredDevices')
+          .doc(normalizedMac.replaceAll(':', '_'))
+          .get();
+      return doc.data()?['channelName'] as String?;
+    } catch (e) {
+      debugPrint('Error getting channel name for MAC: $e');
+      return null;
     }
   }
 

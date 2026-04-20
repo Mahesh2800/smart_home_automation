@@ -231,12 +231,8 @@ class _MyDevicesScreenState extends State<MyDevicesScreen> {
               isOn: d.isOn,
               size: 34,
               onTap: () {
-                final ci = channels.indexWhere((c) => c.name == d.channelName);
-                if (ci != -1) {
-                  final di = channels[ci].devices.indexWhere(
-                      (dev) => dev.name == d.name && dev.plug == d.plug);
-                  if (di != -1) _store.toggleDevice(d.channelName, di);
-                }
+                final trueIdx = _store.originalDeviceIndex(d.channelName, d);
+                if (trueIdx != -1) _store.toggleDevice(d.channelName, trueIdx);
               },
             ),
           ]),

@@ -60,33 +60,62 @@ class IoTApp extends StatelessWidget {
         );
       },
       home: const AuthWrapper(),
-      routes: {
-        '/onboarding':         (_) => const OnboardingScreen(),
-        '/login':              (_) => const LoginScreen(),
-        '/signup':             (_) => const SignupScreen(),
-        '/forgot':             (_) => const ForgotPasswordScreen(),
-        '/check-email':        (_) => const CheckEmailScreen(),
-        '/create-password':    (_) => const CreateNewPasswordScreen(),
-        '/home-setup':         (_) => const HomeSetupScreen(),
-        '/home':               (_) => const HomeScreen(),
-        '/my-channels':        (_) => const MyChannelsScreen(),
-        '/channel-home':       (_) => const ChannelHomeScreen(),
-        '/add-channel-qr':     (_) => const AddChannelQRScreen(),
-        '/scan-channel-qr':    (_) => const AddChannelQRScreen(),
-        '/add-channel-wifi':   (_) => const AddChannelWifiScreen(),
-        '/connecting':         (_) => const ConnectingScreen(),
-        '/connection-success': (_) => const ConnectionSuccessScreen(),
-        '/connection-failed':  (_) => const ConnectionFailedScreen(),
-        '/add-device':         (_) => const AddDeviceToChannelScreen(),
-        '/my-devices':         (_) => const MyDevicesScreen(),
-        '/my-scenes':          (_) => const MyScenesScreen(),
-        '/manage-scene':       (_) => const ManageSceneScreen(),
-        '/users':              (_) => const UsersScreen(),
-        '/user-permissions':   (_) => const UserPermissionsScreen(),
-        '/my-account':         (_) => const MyAccountScreen(),
-      },
+      onGenerateRoute: _generateRoute,
     );
   }
+}
+
+// ── Custom fade+slide route transition ───────────────────────────────────
+
+Route<dynamic> _generateRoute(RouteSettings s) {
+  final Widget page = switch (s.name) {
+    '/onboarding'         => const OnboardingScreen(),
+    '/login'              => const LoginScreen(),
+    '/signup'             => const SignupScreen(),
+    '/forgot'             => const ForgotPasswordScreen(),
+    '/check-email'        => const CheckEmailScreen(),
+    '/create-password'    => const CreateNewPasswordScreen(),
+    '/home-setup'         => const HomeSetupScreen(),
+    '/home'               => const HomeScreen(),
+    '/my-channels'        => const MyChannelsScreen(),
+    '/channel-home'       => const ChannelHomeScreen(),
+    '/add-channel-qr'     => const AddChannelQRScreen(),
+    '/scan-channel-qr'    => const AddChannelQRScreen(),
+    '/add-channel-wifi'   => const AddChannelWifiScreen(),
+    '/connecting'         => const ConnectingScreen(),
+    '/connection-success' => const ConnectionSuccessScreen(),
+    '/connection-failed'  => const ConnectionFailedScreen(),
+    '/add-device'         => const AddDeviceToChannelScreen(),
+    '/my-devices'         => const MyDevicesScreen(),
+    '/my-scenes'          => const MyScenesScreen(),
+    '/manage-scene'       => const ManageSceneScreen(),
+    '/users'              => const UsersScreen(),
+    '/user-permissions'   => const UserPermissionsScreen(),
+    '/my-account'         => const MyAccountScreen(),
+    _                     => const HomeScreen(),
+  };
+  return _FadeSlideRoute(page: page, settings: s);
+}
+
+class _FadeSlideRoute extends PageRouteBuilder {
+  _FadeSlideRoute({required Widget page, required RouteSettings settings})
+      : super(
+          settings: settings,
+          transitionDuration: const Duration(milliseconds: 320),
+          reverseTransitionDuration: const Duration(milliseconds: 260),
+          pageBuilder: (_, __, ___) => page,
+          transitionsBuilder: (_, animation, __, child) {
+            final fade = CurvedAnimation(parent: animation, curve: Curves.easeOut);
+            final slide = Tween<Offset>(
+              begin: const Offset(0, 0.06),
+              end: Offset.zero,
+            ).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic));
+            return FadeTransition(
+              opacity: fade,
+              child: SlideTransition(position: slide, child: child),
+            );
+          },
+        );
 }
 
 class AuthWrapper extends StatefulWidget {

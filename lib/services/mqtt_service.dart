@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart';
 
 import 'package:mqtt_client/mqtt_client.dart';
 import 'package:mqtt_client/mqtt_server_client.dart';
+import '../models/app_store.dart';
 
 enum MqttInboundType {
   channelState,
@@ -121,6 +122,16 @@ class MqttService {
     _uid = null;
   }
 
+  // Sync plug states from known device list (call before publishing to ensure accurate *XXXX# command)
+  void syncPlugStates(String channelName, List<DeviceItem> devices) {
+    final states = List<bool>.filled(4, false);
+    for (final d in devices) {
+      final idx = _plugIndex(d.plug);
+      if (idx >= 0 && idx < 4) states[idx] = d.isOn;
+    }
+    _plugStates[channelName] = states;
+  }
+
   // Build the 4-digit command string for a channel — * prefix required by ESP32
   // e.g. plug 1 ON, rest OFF = "*1000"
   String _buildPlugCommand(String channelName, String plug, bool isOn) {
@@ -196,7 +207,24 @@ class MqttService {
       final raw = MqttPublishPayload.bytesToStringAsString(rec.payload.message).trim();
       debugPrint('MQTT << ${msg.topic} : $raw');
 
-      // Strip * prefix and # suffix if present, then check for 4-digit binary state
+      // Format 1: *MACADDRESS:1010#  or  *CHANNELNAME:1010#
+      final chanAware = RegExp(r'^\*([^:]+):([01]{4})#$').firstMatch(raw);
+      if (chanAware != null) {
+        _eventsCtrl.add(MqttInboundEvent(
+          type: MqttInboundType.deviceState,
+          payload: {
+            'deviceId':   chanAware.group(1)!,  // MAC or channel name
+            'plugStates': chanAware.group(2)!,
+            'plug1': chanAware.group(2)![0] == '1',
+            'plug2': chanAware.group(2)![1] == '1',
+            'plug3': chanAware.group(2)![2] == '1',
+            'plug4': chanAware.group(2)![3] == '1',
+          },
+        ));
+        return;
+      }
+
+      // Format 2: *1010#  (no channel name — legacy, applies to all channels)
       final clean = raw.replaceAll(RegExp(r'^\*|#$'), '');
       if (RegExp(r'^[01]{4}$').hasMatch(clean)) {
         _eventsCtrl.add(MqttInboundEvent(
@@ -212,9 +240,8 @@ class MqttService {
         return;
       }
 
-      // Also handle JSON responses if ESP32 sends them
+      // Format 3: JSON
       try {
-        // ignore: avoid_dynamic_calls
         final decoded = _safeJson(raw);
         if (decoded != null) {
           _eventsCtrl.add(MqttInboundEvent(

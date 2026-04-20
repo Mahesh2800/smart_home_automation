@@ -9,6 +9,7 @@ import '../models/app_store.dart';
 import 'add_channel_wifi_screen.dart';
 import '../services/firestore_service.dart';
 import 'qr_scanner_screen.dart';
+import '../widgets/welcome_tour.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -35,6 +36,9 @@ class _HomeScreenState extends State<HomeScreen> {
     });
     _bleRefreshTimer = Timer.periodic(const Duration(seconds: 3), (_) {
       if (mounted) _store.refreshBleStatus();
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      WelcomeTour.showIfNeeded(context);
     });
   }
 
@@ -66,7 +70,39 @@ class _HomeScreenState extends State<HomeScreen> {
 
     setState(() => _btStatus = 'Reading QR code...');
 
-    final mac = _extractMac(qrResult.trim());
+    final raw = qrResult.trim();
+    final apsisInfo = _parseApsisQr(raw);
+
+    // Validate expiry if APSIS QR
+    if (apsisInfo != null && apsisInfo.expiry != null &&
+        DateTime.now().isAfter(apsisInfo.expiry!)) {
+      setState(() => _btStatus = '');
+      if (!mounted) return;
+      showDialog<void>(
+        context: context,
+        builder: (_) => AlertDialog(
+          title: const Row(children: [
+            Icon(Icons.warning_amber_rounded, color: AppColors.orange, size: 22),
+            SizedBox(width: 8),
+            Text('Device Expired'),
+          ]),
+          content: Text(
+            'This device\'s validity expired on '
+            '${apsisInfo.expiry!.month}/${apsisInfo.expiry!.year}.\n\n'
+            'Please contact Apsis Solutions for a replacement.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('OK'),
+            ),
+          ],
+        ),
+      );
+      return;
+    }
+
+    final mac = _extractMac(raw);
 
     if (mac == null) {
       setState(() => _btStatus = '');
@@ -228,7 +264,15 @@ class _HomeScreenState extends State<HomeScreen> {
       final mac = device.remoteId.str;
       final homeId = _store.homeId;
       if (homeId != null && mac.isNotEmpty) {
-        FirestoreService.instance.registerDevice(homeId, mac);
+        // Use device platform name as channel name (same as add_channel_wifi_screen uses)
+        final channelName = device.platformName.isNotEmpty
+            ? device.platformName
+            : mac;
+        FirestoreService.instance.registerDeviceWithChannel(
+            homeId, mac, channelName);
+        // Update in-memory cache immediately
+        final normalized = mac.toUpperCase().replaceAll(':', '').replaceAll('-', '');
+        _store.updateMacCache(normalized, channelName);
       }
 
       Navigator.pushNamed(
@@ -315,16 +359,67 @@ class _HomeScreenState extends State<HomeScreen> {
     return result;
   }
 
-  // -- Extract MAC from various QR formats
+  // -- Parse APSIS QR format
+  // APSISSMARTHOME:C8478C428849:APSISSOLUTIONS:042026:042027:12:VERH,APSIS_1.0.0:...
+  _QrDeviceInfo? _parseApsisQr(String raw) {
+    final parts = raw.split(':');
+    if (parts.length < 5) return null;
+    if (parts[0].toUpperCase() != 'APSISSMARTHOME') return null;
+
+    final macRaw = parts[1].trim();
+    if (macRaw.length != 12) return null;
+
+    // Format MAC: AABBCCDDEEFF → AA:BB:CC:DD:EE:FF
+    final mac = macRaw.toUpperCase().replaceAllMapped(
+        RegExp(r'.{2}'), (m) => '${m.group(0)}:').trimRight()
+        .replaceAll(RegExp(r':$'), '');
+
+    // Parse expiry date MMYYYY
+    DateTime? expiry;
+    if (parts.length > 4) {
+      final exp = parts[4].trim();
+      if (exp.length == 6) {
+        final month = int.tryParse(exp.substring(0, 2));
+        final year  = int.tryParse(exp.substring(2, 6));
+        if (month != null && year != null) {
+          expiry = DateTime(year, month + 1, 1); // first day of month after expiry
+        }
+      }
+    }
+
+    // Parse version fields
+    String? hwVersion, fwVersion;
+    for (final part in parts.skip(6)) {
+      if (part.startsWith('VERH,')) hwVersion = part.substring(5);
+      if (part.startsWith('VERF,')) fwVersion = part.substring(5);
+    }
+
+    return _QrDeviceInfo(
+      mac: mac,
+      manufacturer: parts.length > 2 ? parts[2] : '',
+      expiry: expiry,
+      hwVersion: hwVersion,
+      fwVersion: fwVersion,
+    );
+  }
+
+  // -- Extract MAC from any QR format (APSIS or legacy)
   String? _extractMac(String raw) {
+    // Try APSIS format first
+    final apsis = _parseApsisQr(raw);
+    if (apsis != null) return apsis.mac;
+
+    // Legacy: standard MAC with colons/dashes
     final macRegex = RegExp(r'([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}');
     final match = macRegex.firstMatch(raw);
     if (match != null) return match.group(0)!.toUpperCase();
 
+    // Legacy: 12 hex chars plain
     final hexRegex = RegExp(r'^[0-9A-Fa-f]{12}$');
     if (hexRegex.hasMatch(raw)) {
       return raw.toUpperCase().replaceAllMapped(
-          RegExp(r'.{2}'), (m) => '${m.group(0)}:').trimRight().replaceAll(RegExp(r':$'), '');
+          RegExp(r'.{2}'), (m) => '${m.group(0)}:').trimRight()
+          .replaceAll(RegExp(r':$'), '');
     }
 
     return null;
@@ -552,10 +647,7 @@ class _HomeScreenState extends State<HomeScreen> {
               const Spacer(),
               PowerButton(
                 isOn: ch.isOn,
-                onTap: () async {
-                  final idx = _store.channels.value.indexWhere((c) => c.name == ch.name);
-                  if (idx != -1) await _store.toggleChannel(idx);
-                },
+                onTap: () => _store.toggleChannelByName(ch.name),
                 size: 32,
               ),
             ]),
@@ -610,53 +702,77 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _sceneChip(SceneItem scene, int idx) {
-    final Color c = scene.isOn ? AppColors.green : AppColors.grey;
-    return GestureDetector(
-      onTap: () => _store.toggleScene(idx),
-      child: Container(
-        width: 140,
-        padding: const EdgeInsets.all(12),
-        decoration: BoxDecoration(
-            color: const Color(0xFFECEBFF),
-            borderRadius: BorderRadius.circular(16)),
-        child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-          Row(children: [
-            const Icon(Icons.nightlight_round, color: AppColors.primaryMid, size: 18),
-            const Spacer(),
-            PowerButton(isOn: scene.isOn, onTap: () => _store.toggleScene(idx), size: 32),
-          ]),
-          const SizedBox(height: 6),
-          Text(scene.name, style: const TextStyle(
-              color: AppColors.primaryMid, fontSize: 13,
-              fontWeight: FontWeight.w700),
-              maxLines: 1, overflow: TextOverflow.ellipsis),
-          const SizedBox(height: 4),
-          Text(
-            scene.timerMinutes > 0
-                ? '${scene.timerMinutes} min timer'
-                : scene.hasSchedule
-                    ? 'Scheduled'
-                    : '${scene.deviceCount} device${scene.deviceCount == 1 ? '' : 's'}',
-            style: const TextStyle(
-                color: AppColors.orange, fontSize: 11,
-                fontWeight: FontWeight.w600)),
-          const SizedBox(height: 6),
-          Container(
-            padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+    return ValueListenableBuilder<Map<String, int>>(
+      valueListenable: _store.sceneCountdowns,
+      builder: (context, countdowns, _) {
+        final countdown = countdowns[scene.name];
+        final hasCountdown = countdown != null && countdown > 0;
+        final Color c = scene.isOn ? AppColors.green : AppColors.grey;
+        return GestureDetector(
+          onTap: () => _store.toggleScene(idx),
+          child: Container(
+            width: 140,
+            padding: const EdgeInsets.all(12),
             decoration: BoxDecoration(
-              color: c.withOpacity(0.12),
-              borderRadius: BorderRadius.circular(20),
-              border: Border.all(color: c, width: 1),
-            ),
-            child: Row(mainAxisSize: MainAxisSize.min, children: [
-              Icon(Icons.power_settings_new, size: 10, color: c),
-              const SizedBox(width: 4),
-              Text(scene.isOn ? 'ON' : 'OFF',
-                  style: TextStyle(fontSize: 9, fontWeight: FontWeight.w700, color: c)),
+                color: const Color(0xFFECEBFF),
+                borderRadius: BorderRadius.circular(16)),
+            child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+              Row(children: [
+                const Icon(Icons.nightlight_round, color: AppColors.primaryMid, size: 18),
+                const Spacer(),
+                PowerButton(isOn: scene.isOn, onTap: () => _store.toggleScene(idx), size: 32),
+              ]),
+              const SizedBox(height: 6),
+              Text(scene.name, style: const TextStyle(
+                  color: AppColors.primaryMid, fontSize: 13,
+                  fontWeight: FontWeight.w700),
+                  maxLines: 1, overflow: TextOverflow.ellipsis),
+              const SizedBox(height: 4),
+              Text(
+                scene.timerMinutes > 0
+                    ? '${scene.timerMinutes} min timer'
+                    : scene.hasSchedule
+                        ? 'Scheduled'
+                        : '${scene.deviceCount} device${scene.deviceCount == 1 ? '' : 's'}',
+                style: const TextStyle(
+                    color: AppColors.orange, fontSize: 11,
+                    fontWeight: FontWeight.w600)),
+              const SizedBox(height: 6),
+              if (hasCountdown)
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: AppColors.orange.withOpacity(0.12),
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(color: AppColors.orange, width: 1),
+                  ),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    const Icon(Icons.timer, size: 10, color: AppColors.orange),
+                    const SizedBox(width: 4),
+                    Text(_store.formatCountdown(countdown),
+                        style: const TextStyle(fontSize: 9, fontWeight: FontWeight.w700,
+                            color: AppColors.orange, fontFamily: 'monospace')),
+                  ]),
+                )
+              else
+                Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 3),
+                  decoration: BoxDecoration(
+                    color: c.withOpacity(0.12),
+                    borderRadius: BorderRadius.circular(20),
+                    border: Border.all(color: c, width: 1),
+                  ),
+                  child: Row(mainAxisSize: MainAxisSize.min, children: [
+                    Icon(Icons.power_settings_new, size: 10, color: c),
+                    const SizedBox(width: 4),
+                    Text(scene.isOn ? 'ON' : 'OFF',
+                        style: TextStyle(fontSize: 9, fontWeight: FontWeight.w700, color: c)),
+                  ]),
+                ),
             ]),
           ),
-        ]),
-      ),
+        );
+      },
     );
   }
 
@@ -754,4 +870,19 @@ class _HomeScreenState extends State<HomeScreen> {
     final m = dt.minute.toString().padLeft(2, '0');
     return '$h:$m ${dt.hour >= 12 ? 'PM' : 'AM'}';
   }
+}
+
+class _QrDeviceInfo {
+  final String mac;
+  final String manufacturer;
+  final DateTime? expiry;
+  final String? hwVersion;
+  final String? fwVersion;
+  const _QrDeviceInfo({
+    required this.mac,
+    required this.manufacturer,
+    this.expiry,
+    this.hwVersion,
+    this.fwVersion,
+  });
 }

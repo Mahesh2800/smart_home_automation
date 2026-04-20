@@ -146,7 +146,14 @@ class AppStore {
   final ValueNotifier<Map<String, String>> homeNames = ValueNotifier({});
   // Allowed device keys for current user in active home (null = full access)
   List<String>? allowedDeviceKeys;
-  List<String>? allowedSceneKeys; // null = full access, [] = no scenes
+  List<String>? allowedSceneKeys;
+
+  // MAC address → channel name cache (avoids Firestore lookup on every MQTT message)
+  final Map<String, String> _macToChannelCache = {};
+
+  void updateMacCache(String normalizedMac, String channelName) {
+    _macToChannelCache[normalizedMac] = channelName;
+  }
 
   bool isDeviceAllowed(String channelName, int deviceIndex) {
     if (allowedDeviceKeys == null) return true;
@@ -159,6 +166,8 @@ class AppStore {
   }
 
   // Returns channels filtered by permission — non-owners only see permitted devices
+  // Each DeviceItem retains its ORIGINAL index via _originalIndex stored in channelName field trick
+  // We instead expose a separate lookup: originalDeviceIndex(channelName, permittedIndex)
   List<ChannelItem> get permittedChannels {
     if (allowedDeviceKeys == null) return channels.value; // owner sees all
     return channels.value.map((ch) {
@@ -168,6 +177,16 @@ class AppStore {
           .toList();
       return ch.copyWith(devices: permittedDevices);
     }).where((ch) => ch.devices.isNotEmpty).toList();
+  }
+
+  /// Given a channel name and a device from permittedChannels,
+  /// returns its TRUE index in the full channels.value device list.
+  int originalDeviceIndex(String channelName, DeviceItem device) {
+    final ci = channels.value.indexWhere((c) => c.name == channelName);
+    if (ci == -1) return -1;
+    return channels.value[ci].devices.indexWhere(
+      (d) => d.name == device.name && d.plug == device.plug,
+    );
   }
 
   // ── Connection mode notifier — UI listens to show BLE/WiFi indicator ──────
@@ -192,11 +211,13 @@ class AppStore {
     // Load all homes user belongs to
     final ids = await _fs.getAllHomeIds();
     allHomeIds.value = ids;
-    // Load home names
+    // Load home names in parallel
+    final nameResults = await Future.wait(
+      ids.map((id) => _fs.getHomeName(id)),
+    );
     final names = <String, String>{};
-    for (final id in ids) {
-      final name = await _fs.getHomeName(id);
-      names[id] = name ?? id;
+    for (var i = 0; i < ids.length; i++) {
+      names[ids[i]] = nameResults[i] ?? ids[i];
     }
     homeNames.value = names;
     // Set active home if not set
@@ -223,9 +244,29 @@ class AppStore {
       allowedDeviceKeys = await _fs.loadPermissions(homeId!, uid, ownerUid);
       allowedSceneKeys  = await _fs.loadScenePermissions(homeId!, uid, ownerUid);
     }
+    // Pre-load MAC → channel cache so MQTT state messages resolve instantly
+    await _loadMacCache();
     startScheduleChecker();
     startMembersListener();
     startPermissionsListener();
+  }
+
+  Future<void> _loadMacCache() async {
+    if (homeId == null) return;
+    _macToChannelCache.clear();
+    try {
+      final macs = await _fs.getRegisteredMacs(homeId!);
+      for (final mac in macs) {
+        final channelName = await _fs.getChannelNameForMac(homeId!, mac);
+        if (channelName != null) {
+          final normalized = mac.toUpperCase().replaceAll(':', '').replaceAll('-', '');
+          _macToChannelCache[normalized] = channelName;
+        }
+      }
+      debugPrint('MAC cache loaded: $_macToChannelCache');
+    } catch (e) {
+      debugPrint('MAC cache load error: $e');
+    }
   }
 
   // Switch active home
@@ -259,13 +300,16 @@ class AppStore {
       if (!snap.exists) {
         // No permissions doc = full access
         allowedDeviceKeys = null;
-        debugPrint('Permissions updated: full access');
+        allowedSceneKeys = null;
+        debugPrint('Permissions updated: full access (no doc)');
         return;
       }
-      final keys = List<String>.from(snap.data()?['allowedDeviceKeys'] ?? []);
-      allowedDeviceKeys = keys.isEmpty ? null : keys;
-      final sceneKeys = snap.data()?['allowedSceneKeys'];
-      allowedSceneKeys = sceneKeys == null ? null : List<String>.from(sceneKeys);
+      final data = snap.data()!;
+      // null field = full access, list (even empty) = restricted
+      final rawKeys = data['allowedDeviceKeys'];
+      allowedDeviceKeys = rawKeys == null ? null : List<String>.from(rawKeys as List);
+      final rawSceneKeys = data['allowedSceneKeys'];
+      allowedSceneKeys = rawSceneKeys == null ? null : List<String>.from(rawSceneKeys as List);
       debugPrint('Permissions updated: devices=$allowedDeviceKeys scenes=$allowedSceneKeys');
       channels.value = List.from(channels.value);
     }, onError: (e) {
@@ -460,6 +504,7 @@ class AppStore {
       members.value = [];
       allowedDeviceKeys = null;
       allowedSceneKeys = null;
+      _macToChannelCache.clear();
       stopScheduleChecker();
       stopMembersListener();
       stopPermissionsListener();
@@ -502,35 +547,62 @@ class AppStore {
     if (homeId != null) await _fs.addChannel(homeId!, newChannel);
   }
 
-  Future<void> toggleChannel(int index) async {
+  // Toggle channel by name — resolves correct index in full list, respects permissions
+  Future<void> toggleChannelByName(String channelName) async {
     final list = List<ChannelItem>.from(channels.value);
-    final previous = list[index].isOn;
-    list[index] = list[index].copyWith(isOn: !previous);
+    final ci = list.indexWhere((c) => c.name == channelName);
+    if (ci == -1) return;
+    final newIsOn = !list[ci].isOn;
+    list[ci] = list[ci].copyWith(isOn: newIsOn);
     channels.value = list;
 
-    bool sent = false;
+    // Determine which devices to control based on permissions
+    final isOwner = allowedDeviceKeys == null;
 
-    // Try BLE first (instant, local)
-    if (_ble.isConnected) {
-      sent = await _ble.sendChannelCommand(list[index].name, list[index].isOn);
-      isBleConnected.value = _ble.isConnected;
+    if (isOwner) {
+      // Owner: send a single channel-level command (all plugs at once)
+      bool sent = false;
+      if (_ble.isConnected) {
+        sent = await _ble.sendChannelCommand(channelName, newIsOn);
+        isBleConnected.value = _ble.isConnected;
+      }
+      if (!sent) {
+        await _ensureRealtimeConnected();
+        sent = await _mqtt.publishChannelCommand(channelName: channelName, isOn: newIsOn);
+      }
+      if (!sent) {
+        list[ci] = list[ci].copyWith(isOn: !newIsOn);
+        channels.value = list;
+        return;
+      }
+      // Update all device states locally
+      for (var i = 0; i < list[ci].devices.length; i++) {
+        await _setDeviceState(channelName, i, newIsOn);
+      }
+    } else {
+      // Member: only send individual commands for permitted devices
+      // Do NOT send a channel-level command — that would hit all plugs
+      bool anySent = false;
+      for (var i = 0; i < list[ci].devices.length; i++) {
+        if (!isDeviceAllowed(channelName, i)) continue;
+        await _setDeviceState(channelName, i, newIsOn);
+        anySent = true;
+      }
+      if (!anySent) {
+        // No permitted devices — revert channel toggle
+        list[ci] = list[ci].copyWith(isOn: !newIsOn);
+        channels.value = list;
+        return;
+      }
     }
 
-    // Fall back to MQTT (remote)
-    if (!sent) {
-      await _ensureRealtimeConnected();
-      sent = await _mqtt.publishChannelCommand(
-        channelName: list[index].name,
-        isOn: list[index].isOn,
-      );
-    }
+    if (homeId != null) _fs.updateChannelState(homeId!, channelName, newIsOn); // fire and forget
+  }
 
-    if (!sent) {
-      list[index] = list[index].copyWith(isOn: previous);
-      channels.value = list;
-      return;
-    }
-    if (homeId != null) await _fs.updateChannelState(homeId!, list[index].name, list[index].isOn);
+  Future<void> toggleChannel(int index) async {
+    final list = channels.value;
+    if (index >= list.length) return;
+    await toggleChannelByName(list[index].name);
   }
 
   Future<void> deleteChannel(String channelName) async {
@@ -572,7 +644,6 @@ class AppStore {
   // ══════════════════════════════════════════════════════════════════════════
 
   Future<void> toggleDevice(String channelName, int deviceIndex) async {
-    // Check permission
     if (!isDeviceAllowed(channelName, deviceIndex)) {
       debugPrint('Permission denied: $channelName|||$deviceIndex');
       return;
@@ -582,40 +653,49 @@ class AppStore {
     if (ci == -1) return;
     final devices = List<DeviceItem>.from(list[ci].devices);
     final previous = devices[deviceIndex].isOn;
-    devices[deviceIndex] = devices[deviceIndex].copyWith(isOn: !previous);
+    final newState = !previous;
+    final toggledPlug = devices[deviceIndex].plug;
+
+    // All devices on the same plug share the same physical switch — sync them all
+    for (var i = 0; i < devices.length; i++) {
+      if (devices[i].plug == toggledPlug) {
+        devices[i] = devices[i].copyWith(isOn: newState);
+      }
+    }
     list[ci] = list[ci].copyWith(devices: devices);
     channels.value = list;
 
     bool sent = false;
-
-    // Try BLE first (instant, local)
     if (_ble.isConnected) {
-      sent = await _ble.sendPlugCommand(
-        channelName,
-        devices[deviceIndex].plug,
-        devices[deviceIndex].isOn,
-      );
+      sent = await _ble.sendPlugCommand(channelName, toggledPlug, newState);
       isBleConnected.value = _ble.isConnected;
     }
-
-    // Fall back to MQTT (remote)
     if (!sent) {
       await _ensureRealtimeConnected();
       sent = await _mqtt.publishDeviceCommand(
         channelName: channelName,
         deviceName: devices[deviceIndex].name,
-        plug: devices[deviceIndex].plug,
-        isOn: devices[deviceIndex].isOn,
+        plug: toggledPlug,
+        isOn: newState,
       );
     }
-
     if (!sent) {
-      devices[deviceIndex] = devices[deviceIndex].copyWith(isOn: previous);
+      // Revert all devices on this plug
+      for (var i = 0; i < devices.length; i++) {
+        if (devices[i].plug == toggledPlug) {
+          devices[i] = devices[i].copyWith(isOn: previous);
+        }
+      }
       list[ci] = list[ci].copyWith(devices: devices);
       channels.value = list;
       return;
     }
-    if (homeId != null) await _fs.updateDeviceState(homeId!, channelName, devices[deviceIndex], devices[deviceIndex].isOn);
+    // Persist state for all devices on this plug — fire and forget, don't block UI
+    if (homeId != null) {
+      for (final d in devices.where((d) => d.plug == toggledPlug)) {
+        _fs.updateDeviceState(homeId!, channelName, d, newState);
+      }
+    }
   }
 
   Future<void> addDeviceToChannel(String channelName, DeviceItem device) async {
@@ -663,6 +743,43 @@ class AppStore {
   // Active scene timers: sceneName -> Timer
   final Map<String, Timer> _sceneTimers = {};
   Timer? _scheduleChecker;
+
+  // Shared countdown state — both HomeScreen and MyScenesScreen listen to this
+  final ValueNotifier<Map<String, int>> sceneCountdowns = ValueNotifier({});
+  final Map<String, Timer> _countdownTimers = {};
+
+  void startSceneCountdown(String sceneName, int minutes) {
+    _countdownTimers[sceneName]?.cancel();
+    final updated = Map<String, int>.from(sceneCountdowns.value);
+    updated[sceneName] = minutes * 60;
+    sceneCountdowns.value = updated;
+    _countdownTimers[sceneName] = Timer.periodic(const Duration(seconds: 1), (t) {
+      final current = Map<String, int>.from(sceneCountdowns.value);
+      final remaining = (current[sceneName] ?? 0) - 1;
+      if (remaining <= 0) {
+        current.remove(sceneName);
+        t.cancel();
+        _countdownTimers.remove(sceneName);
+      } else {
+        current[sceneName] = remaining;
+      }
+      sceneCountdowns.value = current;
+    });
+  }
+
+  void stopSceneCountdown(String sceneName) {
+    _countdownTimers[sceneName]?.cancel();
+    _countdownTimers.remove(sceneName);
+    final updated = Map<String, int>.from(sceneCountdowns.value);
+    updated.remove(sceneName);
+    sceneCountdowns.value = updated;
+  }
+
+  String formatCountdown(int seconds) {
+    final m = seconds ~/ 60;
+    final s = seconds % 60;
+    return '${m.toString().padLeft(2, '0')}:${s.toString().padLeft(2, '0')}';
+  }
 
   void startScheduleChecker() {
     _scheduleChecker?.cancel();
@@ -754,9 +871,10 @@ class AppStore {
         }
       }
     }
-    for (final entry in devicesToControl) {
-      await _setDeviceState(entry.key, entry.value, targetOn);
-    }
+    // Run all device state updates in parallel
+    await Future.wait(
+      devicesToControl.map((e) => _setDeviceState(e.key, e.value, targetOn, force: true)),
+    );
   }
 
   Future<void> toggleScene(int index) async {
@@ -782,7 +900,7 @@ class AppStore {
       scheduleDays: scene.scheduleDays,
     );
     scenes.value = List.from(list);
-    if (homeId != null) await _fs.updateSceneState(homeId!, scene.name, newIsOn);
+    if (homeId != null) _fs.updateSceneState(homeId!, scene.name, newIsOn); // fire and forget
 
     // Collect devices to control
     final devicesToControl = <MapEntry<String, int>>[];
@@ -807,17 +925,19 @@ class AppStore {
       }
     }
 
-    // SET each device to the scene's new state (not toggle)
-    for (final entry in devicesToControl) {
-      await _setDeviceState(entry.key, entry.value, newIsOn);
-    }
+    // Run all device state updates in parallel — don't await sequentially
+    await Future.wait(
+      devicesToControl.map((e) => _setDeviceState(e.key, e.value, newIsOn, force: true)),
+    );
 
     // Cancel any existing timer for this scene
     _sceneTimers[scene.name]?.cancel();
     _sceneTimers.remove(scene.name);
+    stopSceneCountdown(scene.name);
 
     // If turning ON and timer is set, schedule auto-off
     if (newIsOn && scene.timerMinutes > 0) {
+      startSceneCountdown(scene.name, scene.timerMinutes);
       _sceneTimers[scene.name] = Timer(
         Duration(minutes: scene.timerMinutes),
         () async {
@@ -831,24 +951,32 @@ class AppStore {
     }
   }
 
-  // Set a device to a specific state (not toggle)
-  Future<void> _setDeviceState(String channelName, int deviceIndex, bool targetState) async {
+  Future<void> _setDeviceState(String channelName, int deviceIndex, bool targetState, {bool force = false}) async {
     final list = List<ChannelItem>.from(channels.value);
     final ci = list.indexWhere((c) => c.name == channelName);
     if (ci == -1) return;
     final devices = List<DeviceItem>.from(list[ci].devices);
     if (deviceIndex >= devices.length) return;
+    // Skip only if state matches AND not forced (scene activation always forces)
+    if (!force && devices[deviceIndex].isOn == targetState) return;
 
-    // Only send command if state needs to change
-    if (devices[deviceIndex].isOn == targetState) return;
+    final targetPlug = devices[deviceIndex].plug;
 
-    devices[deviceIndex] = devices[deviceIndex].copyWith(isOn: targetState);
+    // Sync all devices on the same plug to the same state
+    for (var i = 0; i < devices.length; i++) {
+      if (devices[i].plug == targetPlug) {
+        devices[i] = devices[i].copyWith(isOn: targetState);
+      }
+    }
     list[ci] = list[ci].copyWith(devices: devices);
     channels.value = list;
 
+    _mqtt.syncPlugStates(channelName, list[ci].devices);
+
     bool sent = false;
     if (_ble.isConnected) {
-      sent = await _ble.sendPlugCommand(channelName, devices[deviceIndex].plug, targetState);
+      _ble.syncPlugStates(channelName, list[ci].devices);
+      sent = await _ble.sendPlugCommand(channelName, targetPlug, targetState);
       isBleConnected.value = _ble.isConnected;
     }
     if (!sent) {
@@ -856,19 +984,24 @@ class AppStore {
       sent = await _mqtt.publishDeviceCommand(
         channelName: channelName,
         deviceName: devices[deviceIndex].name,
-        plug: devices[deviceIndex].plug,
+        plug: targetPlug,
         isOn: targetState,
       );
     }
     if (!sent) {
-      // Revert on failure
-      devices[deviceIndex] = devices[deviceIndex].copyWith(isOn: !targetState);
+      for (var i = 0; i < devices.length; i++) {
+        if (devices[i].plug == targetPlug) {
+          devices[i] = devices[i].copyWith(isOn: !targetState);
+        }
+      }
       list[ci] = list[ci].copyWith(devices: devices);
       channels.value = list;
       return;
     }
     if (homeId != null) {
-      await _fs.updateDeviceState(homeId!, channelName, devices[deviceIndex], targetState);
+      for (final d in devices.where((d) => d.plug == targetPlug)) {
+        _fs.updateDeviceState(homeId!, channelName, d, targetState); // fire and forget
+      }
     }
   }
 
@@ -882,6 +1015,64 @@ class AppStore {
   // ══════════════════════════════════════════════════════════════════════════
 
   Future<void> _handleMqttEvent(MqttInboundEvent event) async {
+    // Handle raw plug-state response from ESP32: { plugStates:'1010', ... }
+    if (event.type == MqttInboundType.deviceState &&
+        event.payload.containsKey('plugStates')) {
+      final plugStates = event.payload['plugStates'] as String;
+      final String? deviceId = event.payload['deviceId'] as String?;
+
+      // deviceId can be a MAC (AABBCCDDEEFF) or channel name
+      // Try to resolve MAC → channel name via registeredDevices
+      String? resolvedChannel;
+      if (deviceId != null) {
+        final directMatch = channels.value.any((c) => c.name == deviceId);
+        if (directMatch) {
+          resolvedChannel = deviceId;
+        } else {
+          // Use in-memory cache — no Firestore call needed
+          final normalizedId = deviceId.toUpperCase().replaceAll(':', '').replaceAll('-', '');
+          resolvedChannel = _macToChannelCache[normalizedId];
+        }
+      }
+
+      final targetChannels = resolvedChannel != null
+          ? channels.value.where((c) => c.name == resolvedChannel).toList()
+          : channels.value; // fallback: apply to all (legacy *XXXX# format)
+
+      for (final ch in targetChannels) {
+        final list = List<ChannelItem>.from(channels.value);
+        final ci = list.indexWhere((c) => c.name == ch.name);
+        if (ci == -1) continue;
+        final devices = List<DeviceItem>.from(list[ci].devices);
+        bool changed = false;
+        final updatedPlugs = <String>{};
+        for (var i = 0; i < devices.length; i++) {
+          final plugIdx = _plugIndexFromLabel(devices[i].plug);
+          if (plugIdx < 0 || plugIdx >= plugStates.length) continue;
+          final newState = plugStates[plugIdx] == '1';
+          if (devices[i].isOn != newState && !updatedPlugs.contains(devices[i].plug)) {
+            updatedPlugs.add(devices[i].plug);
+            for (var j = 0; j < devices.length; j++) {
+              if (devices[j].plug == devices[i].plug) {
+                devices[j] = devices[j].copyWith(isOn: newState);
+              }
+            }
+            changed = true;
+          }
+        }
+        if (changed) {
+          list[ci] = list[ci].copyWith(devices: devices);
+          channels.value = list;
+          if (homeId != null) {
+            for (final d in devices) {
+              await _fs.updateDeviceState(homeId!, ch.name, d, d.isOn);
+            }
+          }
+        }
+      }
+      return;
+    }
+
     if (event.type == MqttInboundType.channelState) {
       final channelName = _readString(event.payload, keys: const ['channelName', 'channel', 'name']);
       final isOn = _readBool(event.payload, keys: const ['isOn', 'state', 'value']);
@@ -984,5 +1175,11 @@ class AppStore {
     } catch (e) {
       debugPrint('MQTT ensure connect failed: $e');
     }
+  }
+
+  int _plugIndexFromLabel(String plug) {
+    final match = RegExp(r'\d+').firstMatch(plug);
+    if (match == null) return -1;
+    return (int.tryParse(match.group(0) ?? '1') ?? 1) - 1;
   }
 }
