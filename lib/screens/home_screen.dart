@@ -66,12 +66,21 @@ class _HomeScreenState extends State<HomeScreen> {
       MaterialPageRoute(builder: (_) => const QRScannerScreen()),
     );
 
-    if (!mounted || qrResult == null || qrResult.trim().isEmpty) return;
+    if (!mounted || qrResult == null || qrResult.trim().isEmpty) {
+      if (mounted && qrResult != null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('QR scan returned empty. Try again.')));
+      }
+      return;
+    }
 
     setState(() => _btStatus = 'Reading QR code...');
 
     final raw = qrResult.trim();
+    debugPrint('[QR] Raw: $raw');
     final apsisInfo = _parseApsisQr(raw);
+    debugPrint('[QR] APSIS parsed mac: ${apsisInfo?.mac}');
+    debugPrint('[QR] APSIS expiry: ${apsisInfo?.expiry}');
 
     // Validate expiry if APSIS QR
     if (apsisInfo != null && apsisInfo.expiry != null &&
@@ -362,17 +371,18 @@ class _HomeScreenState extends State<HomeScreen> {
   // -- Parse APSIS QR format
   // APSISSMARTHOME:C8478C428849:APSISSOLUTIONS:042026:042027:12:VERH,APSIS_1.0.0:...
   _QrDeviceInfo? _parseApsisQr(String raw) {
-    final parts = raw.split(':');
+    final normalized = raw.trim().replaceAll(RegExp(r'\s+'), '');
+    final parts = normalized.split(':');
     if (parts.length < 5) return null;
     if (parts[0].toUpperCase() != 'APSISSMARTHOME') return null;
-
-    final macRaw = parts[1].trim();
+    final macRaw = parts[1].trim().toUpperCase();
     if (macRaw.length != 12) return null;
+    if (!RegExp(r'^[0-9A-F]{12}$').hasMatch(macRaw)) return null;
 
     // Format MAC: AABBCCDDEEFF → AA:BB:CC:DD:EE:FF
-    final mac = macRaw.toUpperCase().replaceAllMapped(
-        RegExp(r'.{2}'), (m) => '${m.group(0)}:').trimRight()
-        .replaceAll(RegExp(r':$'), '');
+    final mac = '${macRaw.substring(0,2)}:${macRaw.substring(2,4)}:'
+                '${macRaw.substring(4,6)}:${macRaw.substring(6,8)}:'
+                '${macRaw.substring(8,10)}:${macRaw.substring(10,12)}';
 
     // Parse expiry date MMYYYY
     DateTime? expiry;
@@ -382,7 +392,7 @@ class _HomeScreenState extends State<HomeScreen> {
         final month = int.tryParse(exp.substring(0, 2));
         final year  = int.tryParse(exp.substring(2, 6));
         if (month != null && year != null) {
-          expiry = DateTime(year, month + 1, 1); // first day of month after expiry
+          expiry = DateTime(year, month + 1, 1);
         }
       }
     }
@@ -409,19 +419,30 @@ class _HomeScreenState extends State<HomeScreen> {
     final apsis = _parseApsisQr(raw);
     if (apsis != null) return apsis.mac;
 
+    // If string looks like APSIS but parser failed, try extracting MAC directly
+    // by finding any 12 consecutive hex chars in the string
+    final hexInString = RegExp(r'[^0-9A-Fa-f]([0-9A-Fa-f]{12})[^0-9A-Fa-f]')
+        .firstMatch(':${raw.toUpperCase()}:');
+    if (hexInString != null) {
+      final m = hexInString.group(1)!;
+      return '${m.substring(0,2)}:${m.substring(2,4)}:${m.substring(4,6)}'
+             ':${m.substring(6,8)}:${m.substring(8,10)}:${m.substring(10,12)}';
+    }
+
     // Legacy: standard MAC with colons/dashes
     final macRegex = RegExp(r'([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}');
     final match = macRegex.firstMatch(raw);
     if (match != null) return match.group(0)!.toUpperCase();
 
-    // Legacy: 12 hex chars plain
+    // Legacy: entire string is 12 hex chars
     final hexRegex = RegExp(r'^[0-9A-Fa-f]{12}$');
-    if (hexRegex.hasMatch(raw)) {
-      return raw.toUpperCase().replaceAllMapped(
-          RegExp(r'.{2}'), (m) => '${m.group(0)}:').trimRight()
-          .replaceAll(RegExp(r':$'), '');
+    if (hexRegex.hasMatch(raw.trim())) {
+      final m = raw.trim().toUpperCase();
+      return '${m.substring(0,2)}:${m.substring(2,4)}:${m.substring(4,6)}'
+             ':${m.substring(6,8)}:${m.substring(8,10)}:${m.substring(10,12)}';
     }
 
+    debugPrint('[QR] Could not extract MAC from: $raw');
     return null;
   }
 

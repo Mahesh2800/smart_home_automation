@@ -39,7 +39,34 @@ class _AddChannelQRScreenState extends State<AddChannelQRScreen> {
 
     setState(() { _status = 'Reading QR code…'; _loading = true; });
 
-    final mac = _extractMac(qrResult.trim());
+    final raw = qrResult.trim();
+
+    // Validate expiry if APSIS QR
+    final apsisInfo = _parseApsisQr(raw);
+    if (apsisInfo != null && apsisInfo.expiry != null &&
+        DateTime.now().isAfter(apsisInfo.expiry!)) {
+      setState(() { _status = ''; _loading = false; });
+      if (!mounted) return;
+      showDialog<void>(
+        context: context,
+        builder: (_) => AlertDialog(
+          title: const Row(children: [
+            Icon(Icons.warning_amber_rounded, color: AppColors.orange, size: 22),
+            SizedBox(width: 8),
+            Text('Device Expired'),
+          ]),
+          content: Text(
+            'This device\'s validity expired on '
+            '${apsisInfo.expiry!.month}/${apsisInfo.expiry!.year}.\n\n'
+            'Please contact Apsis Solutions for a replacement.',
+          ),
+          actions: [TextButton(onPressed: () => Navigator.pop(context), child: const Text('OK'))],
+        ),
+      );
+      return;
+    }
+
+    final mac = _extractMac(raw);
     if (mac == null) {
       setState(() { _status = ''; _loading = false; });
       ScaffoldMessenger.of(context).showSnackBar(
@@ -166,7 +193,12 @@ class _AddChannelQRScreenState extends State<AddChannelQRScreen> {
       final mac = device.remoteId.str;
       final homeId = _store.homeId;
       if (homeId != null && mac.isNotEmpty) {
-        FirestoreService.instance.registerDevice(homeId, mac);
+        final channelName = device.platformName.isNotEmpty
+            ? device.platformName
+            : mac;
+        FirestoreService.instance.registerDeviceWithChannel(homeId, mac, channelName);
+        final normalized = mac.toUpperCase().replaceAll(':', '').replaceAll('-', '');
+        _store.updateMacCache(normalized, channelName);
       }
       Navigator.pushNamed(context, '/add-channel-wifi',
           arguments: AddChannelWifiArgs(device: device, characteristic: found));
@@ -178,16 +210,49 @@ class _AddChannelQRScreenState extends State<AddChannelQRScreen> {
     }
   }
 
+  _ApsisQrInfo? _parseApsisQr(String raw) {
+    final normalized = raw.trim().replaceAll(RegExp(r'\s+'), '');
+    final parts = normalized.split(':');
+    if (parts.length < 5) return null;
+    if (parts[0].toUpperCase() != 'APSISSMARTHOME') return null;
+    final macRaw = parts[1].trim().toUpperCase();
+    if (macRaw.length != 12) return null;
+    if (!RegExp(r'^[0-9A-F]{12}$').hasMatch(macRaw)) return null;
+    final mac = '${macRaw.substring(0,2)}:${macRaw.substring(2,4)}:'
+                '${macRaw.substring(4,6)}:${macRaw.substring(6,8)}:'
+                '${macRaw.substring(8,10)}:${macRaw.substring(10,12)}';
+    DateTime? expiry;
+    if (parts.length > 4) {
+      final exp = parts[4].trim();
+      if (exp.length == 6) {
+        final month = int.tryParse(exp.substring(0, 2));
+        final year  = int.tryParse(exp.substring(2, 6));
+        if (month != null && year != null) expiry = DateTime(year, month + 1, 1);
+      }
+    }
+    return _ApsisQrInfo(mac: mac, expiry: expiry);
+  }
+
   String? _extractMac(String raw) {
+    final apsis = _parseApsisQr(raw);
+    if (apsis != null) return apsis.mac;
+    // Fallback: find any 12 consecutive hex chars
+    final hexInString = RegExp(r'[^0-9A-Fa-f]([0-9A-Fa-f]{12})[^0-9A-Fa-f]')
+        .firstMatch(':${raw.toUpperCase()}:');
+    if (hexInString != null) {
+      final m = hexInString.group(1)!;
+      return '${m.substring(0,2)}:${m.substring(2,4)}:${m.substring(4,6)}'
+             ':${m.substring(6,8)}:${m.substring(8,10)}:${m.substring(10,12)}';
+    }
+    // Legacy: standard MAC with colons/dashes
     final macRegex = RegExp(r'([0-9A-Fa-f]{2}[:\-]){5}[0-9A-Fa-f]{2}');
     final match = macRegex.firstMatch(raw);
     if (match != null) return match.group(0)!.toUpperCase();
-    final hexRegex = RegExp(r'^[0-9A-Fa-f]{12}$');
-    if (hexRegex.hasMatch(raw)) {
-      return raw.toUpperCase()
-          .replaceAllMapped(RegExp(r'.{2}'), (m) => '${m.group(0)}:')
-          .trimRight()
-          .replaceAll(RegExp(r':$'), '');
+    // Legacy: entire string is 12 hex chars
+    if (RegExp(r'^[0-9A-Fa-f]{12}$').hasMatch(raw.trim())) {
+      final m = raw.trim().toUpperCase();
+      return '${m.substring(0,2)}:${m.substring(2,4)}:${m.substring(4,6)}'
+             ':${m.substring(6,8)}:${m.substring(8,10)}:${m.substring(10,12)}';
     }
     return null;
   }
@@ -271,4 +336,10 @@ class _AddChannelQRScreenState extends State<AddChannelQRScreen> {
       ),
     );
   }
+}
+
+class _ApsisQrInfo {
+  final String mac;
+  final DateTime? expiry;
+  const _ApsisQrInfo({required this.mac, this.expiry});
 }

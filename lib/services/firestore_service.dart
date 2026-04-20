@@ -394,15 +394,28 @@ class FirestoreService {
   // ══════════════════════════════════════════════════════════════════════════
 
   Future<String?> getDeviceOwnerHomeId(String mac) async {
+    final uid = _uid;
+    if (uid == null) return null;
     try {
       final normalizedMac = mac.toUpperCase().replaceAll('-', ':');
-      final snap = await _db
-          .collectionGroup('registeredDevices')
-          .where('mac', isEqualTo: normalizedMac)
-          .limit(1)
-          .get();
-      if (snap.docs.isEmpty) return null;
-      return snap.docs.first.data()['homeId'] as String?;
+      final docId = normalizedMac.replaceAll(':', '_');
+
+      // First check the user's own homes — avoids collectionGroup permission issue
+      final userDoc = await _db.collection('users').doc(uid).get();
+      final homeIds = List<String>.from(userDoc.data()?['homeIds'] ?? []);
+      final legacyHomeId = userDoc.data()?['homeId'] as String?;
+      if (legacyHomeId != null && !homeIds.contains(legacyHomeId)) {
+        homeIds.add(legacyHomeId);
+      }
+
+      for (final homeId in homeIds) {
+        final doc = await _homeDoc(homeId)
+            .collection('registeredDevices')
+            .doc(docId)
+            .get();
+        if (doc.exists) return homeId;
+      }
+      return null; // not found in any of the user's homes
     } catch (e) {
       debugPrint('Error checking device ownership: $e');
       return null;
