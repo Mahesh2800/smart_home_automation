@@ -151,8 +151,29 @@ class AppStore {
   // MAC address → channel name cache (avoids Firestore lookup on every MQTT message)
   final Map<String, String> _macToChannelCache = {};
 
+  // Get the WiFi MAC for a channel (used for MQTT topic routing)
+  String? _getMacForChannel(String channelName) {
+    for (final entry in _macToChannelCache.entries) {
+      if (entry.value == channelName) {
+        final mac = _formatMacFromHex(entry.key);
+        debugPrint('[MQTT Topic] Channel "$channelName" → MAC $mac');
+        return mac;
+      }
+    }
+    if (_macToChannelCache.isNotEmpty) {
+      final mac = _formatMacFromHex(_macToChannelCache.keys.first);
+      debugPrint('[MQTT Topic] No MAC for "$channelName", using first: $mac');
+      return mac;
+    }
+    debugPrint('[MQTT Topic] No MACs registered! Publishing to fallback topic.');
+    return null;
+  }
+
   void updateMacCache(String normalizedMac, String channelName) {
     _macToChannelCache[normalizedMac] = channelName;
+    // Update MQTT subscriptions with new MAC
+    _mqtt.setRegisteredMacs(List<String>.from(_macToChannelCache.keys
+        .map((k) => _formatMacFromHex(k))));
   }
 
   bool isDeviceAllowed(String channelName, int deviceIndex) {
@@ -246,9 +267,19 @@ class AppStore {
     }
     // Pre-load MAC → channel cache so MQTT state messages resolve instantly
     await _loadMacCache();
+    // Register MACs with MQTT service so it subscribes to correct topics
+    _mqtt.setRegisteredMacs(List<String>.from(_macToChannelCache.keys
+        .map((k) => _formatMacFromHex(k))));
     startScheduleChecker();
     startMembersListener();
     startPermissionsListener();
+  }
+
+  // Convert 12-char hex MAC to colon format for MQTT topics
+  String _formatMacFromHex(String hex) {
+    if (hex.length != 12) return hex;
+    return '${hex.substring(0,2)}:${hex.substring(2,4)}:${hex.substring(4,6)}'
+           ':${hex.substring(6,8)}:${hex.substring(8,10)}:${hex.substring(10,12)}';
   }
 
   Future<void> _loadMacCache() async {
@@ -256,14 +287,17 @@ class AppStore {
     _macToChannelCache.clear();
     try {
       final macs = await _fs.getRegisteredMacs(homeId!);
+      debugPrint('[MAC Cache] Registered MACs from Firestore: $macs');
       for (final mac in macs) {
         final channelName = await _fs.getChannelNameForMac(homeId!, mac);
         if (channelName != null) {
           final normalized = mac.toUpperCase().replaceAll(':', '').replaceAll('-', '');
           _macToChannelCache[normalized] = channelName;
+          debugPrint('[MAC Cache] $normalized → $channelName');
         }
       }
-      debugPrint('MAC cache loaded: $_macToChannelCache');
+      debugPrint('[MAC Cache] Final cache: $_macToChannelCache');
+      debugPrint('[MAC Cache] MQTT topics will use: ${_macToChannelCache.keys.map(_formatMacFromHex).toList()}');
     } catch (e) {
       debugPrint('MAC cache load error: $e');
     }
@@ -568,7 +602,9 @@ class AppStore {
       }
       if (!sent) {
         await _ensureRealtimeConnected();
-        sent = await _mqtt.publishChannelCommand(channelName: channelName, isOn: newIsOn);
+        sent = await _mqtt.publishChannelCommand(
+            channelName: channelName, isOn: newIsOn,
+            mac: _getMacForChannel(channelName));
       }
       if (!sent) {
         list[ci] = list[ci].copyWith(isOn: !newIsOn);
@@ -643,6 +679,15 @@ class AppStore {
   //  DEVICE OPERATIONS
   // ══════════════════════════════════════════════════════════════════════════
 
+  // Debounce: ignore incoming MQTT state for 2s after a local toggle to prevent flicker
+  final Map<String, DateTime> _lastLocalToggle = {};
+
+  bool _isRecentlyToggled(String channelName) {
+    final last = _lastLocalToggle[channelName];
+    if (last == null) return false;
+    return DateTime.now().difference(last).inMilliseconds < 2000;
+  }
+
   Future<void> toggleDevice(String channelName, int deviceIndex) async {
     if (!isDeviceAllowed(channelName, deviceIndex)) {
       debugPrint('Permission denied: $channelName|||$deviceIndex');
@@ -664,6 +709,7 @@ class AppStore {
     }
     list[ci] = list[ci].copyWith(devices: devices);
     channels.value = list;
+    _lastLocalToggle[channelName] = DateTime.now(); // mark for debounce
 
     bool sent = false;
     if (_ble.isConnected) {
@@ -677,6 +723,7 @@ class AppStore {
         deviceName: devices[deviceIndex].name,
         plug: toggledPlug,
         isOn: newState,
+        mac: _getMacForChannel(channelName),
       );
     }
     if (!sent) {
@@ -830,48 +877,15 @@ class AppStore {
     if (index >= list.length) return;
     final scene = list[index];
     if (scene.isOn == targetOn) return;
-    list[index] = SceneItem(
-      name: scene.name,
-      deviceCount: scene.deviceCount,
-      isOn: targetOn,
-      icon: scene.icon,
-      deviceKeys: scene.deviceKeys,
-      timerMinutes: scene.timerMinutes,
-      scheduleStartHour: scene.scheduleStartHour,
-      scheduleStartMinute: scene.scheduleStartMinute,
-      scheduleEndHour: scene.scheduleEndHour,
-      scheduleEndMinute: scene.scheduleEndMinute,
-      scheduleDays: scene.scheduleDays,
-    );
+    list[index] = _copyScene(scene, isOn: targetOn);
     scenes.value = List.from(list);
-    if (homeId != null) await _fs.updateSceneState(homeId!, scene.name, targetOn);
-
-    // Cancel timer if turning off
+    if (homeId != null) _fs.updateSceneState(homeId!, scene.name, targetOn);
     if (!targetOn) {
       _sceneTimers[scene.name]?.cancel();
       _sceneTimers.remove(scene.name);
+      stopSceneCountdown(scene.name);
     }
-
-    final devicesToControl = <MapEntry<String, int>>[];
-    if (scene.deviceKeys.isNotEmpty) {
-      for (final key in scene.deviceKeys) {
-        final parts = key.split('|||');
-        if (parts.length != 2) continue;
-        final channelName = parts[0];
-        final deviceIndex = int.tryParse(parts[1]);
-        if (deviceIndex == null) continue;
-        final ci = channels.value.indexWhere((c) => c.name == channelName);
-        if (ci == -1 || deviceIndex >= channels.value[ci].devices.length) continue;
-        devicesToControl.add(MapEntry(channelName, deviceIndex));
-      }
-    } else {
-      for (final ch in channels.value) {
-        for (var i = 0; i < ch.devices.length; i++) {
-          devicesToControl.add(MapEntry(ch.name, i));
-        }
-      }
-    }
-    // Run all device state updates in parallel
+    final devicesToControl = _collectSceneDevices(scene);
     await Future.wait(
       devicesToControl.map((e) => _setDeviceState(e.key, e.value, targetOn, force: true)),
     );
@@ -880,31 +894,99 @@ class AppStore {
   Future<void> toggleScene(int index) async {
     final list = List<SceneItem>.from(scenes.value);
     final scene = list[index];
-    // Check scene permission
     if (!isSceneAllowed(scene.name)) {
       debugPrint('Scene permission denied: ${scene.name}');
       return;
     }
+
+    final bool hasTimer = scene.timerMinutes > 0;
+    final bool actualDevicesOn = _areSceneDevicesOn(scene);
+
+    // Devices are physically ON but scene is marked OFF + has timer
+    // → mark scene ON and start timer without sending ON commands
+    if (!scene.isOn && actualDevicesOn && hasTimer) {
+      list[index] = _copyScene(scene, isOn: true);
+      scenes.value = List.from(list);
+      if (homeId != null) _fs.updateSceneState(homeId!, scene.name, true);
+      _startSceneTimer(scene);
+      return;
+    }
+
+    // Scene already ON + has timer → restart timer, don't toggle devices
+    if (scene.isOn && hasTimer) {
+      _startSceneTimer(scene);
+      return;
+    }
+
+    // Normal toggle
     final newIsOn = !scene.isOn;
-    list[index] = SceneItem(
-      name: scene.name,
-      deviceCount: scene.deviceCount,
-      isOn: newIsOn,
-      icon: scene.icon,
-      deviceKeys: scene.deviceKeys,
-      timerMinutes: scene.timerMinutes,
-      scheduleStartHour: scene.scheduleStartHour,
-      scheduleStartMinute: scene.scheduleStartMinute,
-      scheduleEndHour: scene.scheduleEndHour,
-      scheduleEndMinute: scene.scheduleEndMinute,
-      scheduleDays: scene.scheduleDays,
-    );
+    list[index] = _copyScene(scene, isOn: newIsOn);
     scenes.value = List.from(list);
-    if (homeId != null) _fs.updateSceneState(homeId!, scene.name, newIsOn); // fire and forget
+    if (homeId != null) _fs.updateSceneState(homeId!, scene.name, newIsOn);
 
-    // Collect devices to control
-    final devicesToControl = <MapEntry<String, int>>[];
+    final devicesToControl = _collectSceneDevices(scene);
+    await Future.wait(
+      devicesToControl.map((e) => _setDeviceState(e.key, e.value, newIsOn, force: true)),
+    );
 
+    // Cancel existing timer
+    _sceneTimers[scene.name]?.cancel();
+    _sceneTimers.remove(scene.name);
+    stopSceneCountdown(scene.name);
+
+    // Start timer only when turning ON
+    if (newIsOn && hasTimer) _startSceneTimer(scene);
+  }
+
+  // Check if all devices assigned to a scene are currently ON
+  bool _areSceneDevicesOn(SceneItem scene) {
+    if (scene.deviceKeys.isEmpty) return false;
+    for (final key in scene.deviceKeys) {
+      final parts = key.split('|||');
+      if (parts.length != 2) continue;
+      final channelName = parts[0];
+      final deviceIndex = int.tryParse(parts[1]);
+      if (deviceIndex == null) continue;
+      final ci = channels.value.indexWhere((c) => c.name == channelName);
+      if (ci == -1 || deviceIndex >= channels.value[ci].devices.length) continue;
+      if (!channels.value[ci].devices[deviceIndex].isOn) return false;
+    }
+    return true;
+  }
+
+  // Start (or restart) the auto-off timer for a scene
+  void _startSceneTimer(SceneItem scene) {
+    _sceneTimers[scene.name]?.cancel();
+    _sceneTimers.remove(scene.name);
+    stopSceneCountdown(scene.name);
+    startSceneCountdown(scene.name, scene.timerMinutes);
+    _sceneTimers[scene.name] = Timer(
+      Duration(minutes: scene.timerMinutes),
+      () => _turnSceneOff(scene.name), // direct off — never restarts timer
+    );
+  }
+
+  // Turn a scene OFF directly — used by timer callback to avoid re-triggering timer logic
+  Future<void> _turnSceneOff(String sceneName) async {
+    final list = List<SceneItem>.from(scenes.value);
+    final idx = list.indexWhere((s) => s.name == sceneName);
+    if (idx == -1 || !list[idx].isOn) return;
+    final scene = list[idx];
+    list[idx] = _copyScene(scene, isOn: false);
+    scenes.value = List.from(list);
+    if (homeId != null) _fs.updateSceneState(homeId!, sceneName, false);
+    _sceneTimers[sceneName]?.cancel();
+    _sceneTimers.remove(sceneName);
+    stopSceneCountdown(sceneName);
+    final devicesToControl = _collectSceneDevices(scene);
+    await Future.wait(
+      devicesToControl.map((e) => _setDeviceState(e.key, e.value, false, force: true)),
+    );
+  }
+
+  // Collect device entries for a scene
+  List<MapEntry<String, int>> _collectSceneDevices(SceneItem scene) {
+    final result = <MapEntry<String, int>>[];
     if (scene.deviceKeys.isNotEmpty) {
       for (final key in scene.deviceKeys) {
         final parts = key.split('|||');
@@ -914,42 +996,26 @@ class AppStore {
         if (deviceIndex == null) continue;
         final ci = channels.value.indexWhere((c) => c.name == channelName);
         if (ci == -1 || deviceIndex >= channels.value[ci].devices.length) continue;
-        devicesToControl.add(MapEntry(channelName, deviceIndex));
+        result.add(MapEntry(channelName, deviceIndex));
       }
     } else {
-      // No devices assigned — control all devices
       for (final ch in channels.value) {
         for (var i = 0; i < ch.devices.length; i++) {
-          devicesToControl.add(MapEntry(ch.name, i));
+          result.add(MapEntry(ch.name, i));
         }
       }
     }
-
-    // Run all device state updates in parallel — don't await sequentially
-    await Future.wait(
-      devicesToControl.map((e) => _setDeviceState(e.key, e.value, newIsOn, force: true)),
-    );
-
-    // Cancel any existing timer for this scene
-    _sceneTimers[scene.name]?.cancel();
-    _sceneTimers.remove(scene.name);
-    stopSceneCountdown(scene.name);
-
-    // If turning ON and timer is set, schedule auto-off
-    if (newIsOn && scene.timerMinutes > 0) {
-      startSceneCountdown(scene.name, scene.timerMinutes);
-      _sceneTimers[scene.name] = Timer(
-        Duration(minutes: scene.timerMinutes),
-        () async {
-          final currentList = List<SceneItem>.from(scenes.value);
-          final idx = currentList.indexWhere((s) => s.name == scene.name);
-          if (idx != -1 && currentList[idx].isOn) {
-            await toggleScene(idx);
-          }
-        },
-      );
-    }
+    return result;
   }
+
+  // Copy a SceneItem with a new isOn value
+  SceneItem _copyScene(SceneItem s, {required bool isOn}) => SceneItem(
+    name: s.name, deviceCount: s.deviceCount, isOn: isOn,
+    icon: s.icon, deviceKeys: s.deviceKeys, timerMinutes: s.timerMinutes,
+    scheduleStartHour: s.scheduleStartHour, scheduleStartMinute: s.scheduleStartMinute,
+    scheduleEndHour: s.scheduleEndHour, scheduleEndMinute: s.scheduleEndMinute,
+    scheduleDays: s.scheduleDays,
+  );
 
   Future<void> _setDeviceState(String channelName, int deviceIndex, bool targetState, {bool force = false}) async {
     final list = List<ChannelItem>.from(channels.value);
@@ -986,6 +1052,7 @@ class AppStore {
         deviceName: devices[deviceIndex].name,
         plug: targetPlug,
         isOn: targetState,
+        mac: _getMacForChannel(channelName),
       );
     }
     if (!sent) {
@@ -1040,6 +1107,11 @@ class AppStore {
           : channels.value; // fallback: apply to all (legacy *XXXX# format)
 
       for (final ch in targetChannels) {
+        // Skip if this channel was recently toggled locally — prevents flicker from MQTT echo
+        if (_isRecentlyToggled(ch.name)) {
+          debugPrint('[MQTT] Ignoring echo for recently toggled channel: ${ch.name}');
+          continue;
+        }
         final list = List<ChannelItem>.from(channels.value);
         final ci = list.indexWhere((c) => c.name == ch.name);
         if (ci == -1) continue;
@@ -1170,6 +1242,8 @@ class AppStore {
     if (_mqtt.isConnected) return;
     final uid = FirebaseAuth.instance.currentUser?.uid;
     if (uid == null || uid.trim().isEmpty) return;
+    // Don't attempt if already connecting
+    if (_mqtt.isConnecting) return;
     try {
       await _mqtt.connectForUser(uid, homeId: homeId);
     } catch (e) {

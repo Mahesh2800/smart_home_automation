@@ -49,7 +49,7 @@ class _MyChannelsScreenState extends State<MyChannelsScreen> {
                 child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
                   // Top bar
                   Row(children: [
-                    IconButton(icon: const Icon(Icons.arrow_back, color: AppColors.primaryMid), onPressed: () => Navigator.pop(context)),
+                    IconButton(icon: const Icon(Icons.arrow_back_ios_new, color: AppColors.primaryDark, size: 20), onPressed: () => Navigator.pop(context)),
                     const Spacer(),
                     const Row(children: [
                       Icon(Icons.grid_view_rounded, color: AppColors.primaryMid, size: 22),

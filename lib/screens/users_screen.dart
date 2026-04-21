@@ -15,6 +15,8 @@ class UsersScreen extends StatefulWidget {
 class _UsersScreenState extends State<UsersScreen> {
   final _store = AppStore.instance;
   bool _loadingMembers = false;
+  // Cache permissions per member uid
+  final Map<String, Map<String, dynamic>> _memberPermissions = {};
 
   @override
   void initState() {
@@ -50,6 +52,19 @@ class _UsersScreenState extends State<UsersScreen> {
 
     if (mounted) setState(() => _loadingMembers = false);
     _store.startMembersListener();
+    // Load permissions for all non-owner members
+    _loadAllMemberPermissions();
+  }
+
+  Future<void> _loadAllMemberPermissions() async {
+    final homeId = _store.homeId;
+    if (homeId == null) return;
+    for (final member in _store.members.value) {
+      if (member.isOwner) continue;
+      final perms = await FirestoreService.instance
+          .loadMemberPermissions(homeId, member.uid);
+      if (mounted) setState(() => _memberPermissions[member.uid] = perms);
+    }
   }
 
   String _greeting() {
@@ -391,9 +406,16 @@ class _UsersScreenState extends State<UsersScreen> {
         const SizedBox(height: 16),
         // Permissions — only owner can manage others, or viewing self
         if (!isSelf)
-          _sheetItem('Permissions to access devices', () {
+          _sheetItem('Permissions to access devices', () async {
             Navigator.pop(context);
-            Navigator.pushNamed(context, '/user-permissions', arguments: member);
+            await Navigator.pushNamed(context, '/user-permissions', arguments: member);
+            // Reload permissions after editing
+            final homeId = _store.homeId;
+            if (homeId != null && mounted) {
+              final perms = await FirestoreService.instance
+                  .loadMemberPermissions(homeId, member.uid);
+              if (mounted) setState(() => _memberPermissions[member.uid] = perms);
+            }
           }),
         // Owner viewing their own card → both Leave and Delete
         if (isSelf && isOwner) ...[
@@ -748,7 +770,7 @@ class _UsersScreenState extends State<UsersScreen> {
                                   crossAxisCount: 2,
                                   mainAxisSpacing: 14,
                                   crossAxisSpacing: 14,
-                                  childAspectRatio: 0.9),
+                                  childAspectRatio: 0.82),
                               itemCount: members.length,
                               itemBuilder: (_, i) => _memberCard(members[i]),
                             ),
@@ -768,6 +790,26 @@ class _UsersScreenState extends State<UsersScreen> {
   }
 
   Widget _memberCard(MemberItem member) {
+    final perms = _memberPermissions[member.uid];
+    final deviceKeys = perms?['deviceKeys'];
+    final sceneKeys  = perms?['sceneKeys'];
+
+    String deviceLabel;
+    String sceneLabel;
+
+    if (member.isOwner) {
+      deviceLabel = 'All Devices';
+      sceneLabel  = 'All Scenes';
+    } else if (perms == null) {
+      deviceLabel = '...';
+      sceneLabel  = '...';
+    } else {
+      final dCount = deviceKeys == null ? null : (deviceKeys as List).length;
+      deviceLabel = dCount == null ? 'All Devices' : '$dCount Device${dCount == 1 ? '' : 's'}';
+      final sCount = sceneKeys == null ? null : (sceneKeys as List).length;
+      sceneLabel  = sCount == null ? 'All Scenes'  : '$sCount Scene${sCount == 1 ? '' : 's'}';
+    }
+
     return Container(
       padding: const EdgeInsets.all(10),
       decoration: BoxDecoration(
@@ -803,6 +845,22 @@ class _UsersScreenState extends State<UsersScreen> {
             style: const TextStyle(color: AppColors.primaryDark,
                 fontSize: 13, fontWeight: FontWeight.w700),
             maxLines: 1, overflow: TextOverflow.ellipsis),
+        const SizedBox(height: 4),
+        Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+          const Icon(Icons.power_outlined, size: 11, color: AppColors.textLight),
+          const SizedBox(width: 3),
+          Text(deviceLabel,
+              style: const TextStyle(color: AppColors.textLight,
+                  fontSize: 11, fontWeight: FontWeight.w500)),
+        ]),
+        const SizedBox(height: 2),
+        Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+          const Icon(Icons.nightlight_round, size: 11, color: AppColors.textLight),
+          const SizedBox(width: 3),
+          Text(sceneLabel,
+              style: const TextStyle(color: AppColors.textLight,
+                  fontSize: 11, fontWeight: FontWeight.w500)),
+        ]),
         const SizedBox(height: 6),
         OutlinedButton(
           onPressed: () => _showMemberOptions(member),

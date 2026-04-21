@@ -124,18 +124,19 @@ class _AddChannelQRScreenState extends State<AddChannelQRScreen> {
               backgroundColor: AppColors.red));
       return;
     }
-    await _connectAndGoToWifi(device);
+    await _connectAndGoToWifi(device, wifiMac: mac);
   }
 
   Future<BluetoothDevice?> _findDeviceByMac(String mac) async {
-    final target = mac.toUpperCase().replaceAll(':', '').replaceAll('-', '');
+    final base = mac.toUpperCase().replaceAll(':', '').replaceAll('-', '');
+    final targets = _macVariants(base);
     BluetoothDevice? found;
     final completer = Completer<BluetoothDevice?>();
     await FlutterBluePlus.startScan(timeout: const Duration(seconds: 10));
     final sub = FlutterBluePlus.scanResults.listen((results) {
       for (final r in results) {
         final id = r.device.remoteId.str.toUpperCase().replaceAll(':', '').replaceAll('-', '');
-        if (id == target) {
+        if (targets.contains(id)) {
           found = r.device;
           if (!completer.isCompleted) completer.complete(r.device);
           break;
@@ -151,7 +152,17 @@ class _AddChannelQRScreenState extends State<AddChannelQRScreen> {
     return result;
   }
 
-  Future<void> _connectAndGoToWifi(BluetoothDevice device) async {
+  Set<String> _macVariants(String hexMac) {
+    final base = int.tryParse(hexMac, radix: 16);
+    if (base == null) return {hexMac};
+    return {
+      hexMac,
+      (base + 1).toRadixString(16).toUpperCase().padLeft(12, '0'),
+      (base + 2).toRadixString(16).toUpperCase().padLeft(12, '0'),
+    };
+  }
+
+  Future<void> _connectAndGoToWifi(BluetoothDevice device, {String? wifiMac}) async {
     setState(() => _status =
         'Connecting to ${device.platformName.isNotEmpty ? device.platformName : device.remoteId}…');
     try {

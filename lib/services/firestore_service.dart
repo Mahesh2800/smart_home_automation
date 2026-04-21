@@ -358,8 +358,22 @@ class FirestoreService {
     }
   }
 
+  // Load both device and scene permissions for a member (for display in UI)
+  Future<Map<String, dynamic>> loadMemberPermissions(String homeId, String memberUid) async {
+    try {
+      final doc = await _homeDoc(homeId).collection('permissions').doc(memberUid).get();
+      if (!doc.exists) return {'deviceKeys': null, 'sceneKeys': null};
+      final data = doc.data()!;
+      return {
+        'deviceKeys': data['allowedDeviceKeys'],
+        'sceneKeys':  data['allowedSceneKeys'],
+      };
+    } catch (e) {
+      return {'deviceKeys': null, 'sceneKeys': null};
+    }
+  }
+
   Future<List<String>?> loadPermissions(String homeId, String memberUid, String ownerUid) async {
-    if (memberUid == ownerUid) return null;
     try {
       final doc = await _homeDoc(homeId).collection('permissions').doc(memberUid).get();
       if (!doc.exists) return null;

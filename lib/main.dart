@@ -147,7 +147,11 @@ class _AuthWrapperState extends State<AuthWrapper> {
       return;
     }
 
-    // When owner removes this user, navigate to home-setup in real time
+    // Start MQTT only after homeId is known — avoids duplicate connection with startRealtime
+    AppStore.instance.startRealtime(uid).catchError((e) {
+      debugPrint('Realtime MQTT start failed: $e');
+    });
+
     AppStore.instance.setOnRemovedFromHome(() {
       if (mounted) Navigator.pushNamedAndRemoveUntil(context, '/home-setup', (_) => false);
     });
@@ -180,9 +184,6 @@ class _AuthWrapperState extends State<AuthWrapper> {
             _navigated = false;
             _initializing = true;
             Future.microtask(() => _initForUser(uid));
-            AppStore.instance.startRealtime(uid).catchError((e) {
-              debugPrint('Realtime MQTT start failed: $e');
-            });
           }
           return const Scaffold(body: Center(child: _StartupLogoAnimation()));
         }

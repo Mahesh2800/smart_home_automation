@@ -184,45 +184,51 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
 
-    await _connectAndGoToWifi(device);
+    await _connectAndGoToWifi(device, wifiMac: mac);
   }
 
   // -- Scan BLE for up to 10s, return device matching MAC
+  // ESP32 BLE MAC = WiFi MAC + 2, so we try WiFi MAC, +1, and +2
   Future<BluetoothDevice?> _findDeviceByMac(String mac) async {
-    final normalizedTarget = mac.toUpperCase().replaceAll(':', '').replaceAll('-', '');
+    final base = mac.toUpperCase().replaceAll(':', '').replaceAll('-', '');
+    final targets = _macVariants(base);
     BluetoothDevice? found;
-
     final completer = Completer<BluetoothDevice?>();
     StreamSubscription? sub;
-
     await FlutterBluePlus.startScan(timeout: const Duration(seconds: 10));
-
     sub = FlutterBluePlus.scanResults.listen((results) {
       for (final r in results) {
         final deviceMac = r.device.remoteId.str
             .toUpperCase().replaceAll(':', '').replaceAll('-', '');
-        if (deviceMac == normalizedTarget) {
+        if (targets.contains(deviceMac)) {
           found = r.device;
           if (!completer.isCompleted) completer.complete(r.device);
           break;
         }
       }
     });
-
     FlutterBluePlus.isScanning.listen((scanning) {
-      if (!scanning && !completer.isCompleted) {
-        completer.complete(found);
-      }
+      if (!scanning && !completer.isCompleted) completer.complete(found);
     });
-
     final result = await completer.future;
     await sub.cancel();
     await FlutterBluePlus.stopScan();
     return result;
   }
 
+  // Returns WiFi MAC and BLE MAC variants (WiFi+1, WiFi+2)
+  Set<String> _macVariants(String hexMac) {
+    final base = int.tryParse(hexMac, radix: 16);
+    if (base == null) return {hexMac};
+    return {
+      hexMac,
+      (base + 1).toRadixString(16).toUpperCase().padLeft(12, '0'),
+      (base + 2).toRadixString(16).toUpperCase().padLeft(12, '0'),
+    };
+  }
+
   // -- Connect to device and navigate to WiFi screen
-  Future<void> _connectAndGoToWifi(BluetoothDevice device) async {
+  Future<void> _connectAndGoToWifi(BluetoothDevice device, {String? wifiMac}) async {
     setState(() => _btStatus =
         'Connecting to ${device.platformName.isNotEmpty ? device.platformName : device.remoteId}...');
 
@@ -270,17 +276,16 @@ class _HomeScreenState extends State<HomeScreen> {
 
       _store.connectBle(device);
 
-      final mac = device.remoteId.str;
+      // Use WiFi MAC from QR (not BLE MAC) — firmware MQTT topic uses WiFi MAC
+      final registrationMac = wifiMac ?? device.remoteId.str;
       final homeId = _store.homeId;
-      if (homeId != null && mac.isNotEmpty) {
-        // Use device platform name as channel name (same as add_channel_wifi_screen uses)
+      if (homeId != null && registrationMac.isNotEmpty) {
         final channelName = device.platformName.isNotEmpty
             ? device.platformName
-            : mac;
+            : registrationMac;
         FirestoreService.instance.registerDeviceWithChannel(
-            homeId, mac, channelName);
-        // Update in-memory cache immediately
-        final normalized = mac.toUpperCase().replaceAll(':', '').replaceAll('-', '');
+            homeId, registrationMac, channelName);
+        final normalized = registrationMac.toUpperCase().replaceAll(':', '').replaceAll('-', '');
         _store.updateMacCache(normalized, channelName);
       }
 

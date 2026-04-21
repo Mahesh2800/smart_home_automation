@@ -12,6 +12,7 @@ class LoginScreen extends StatefulWidget {
 class _LoginScreenState extends State<LoginScreen> {
   bool _obscure = true;
   bool _rememberMe = false;
+  bool _loading = false;
   final _emailCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
   final FirebaseAuth _auth = FirebaseAuth.instance;
@@ -24,18 +25,35 @@ class _LoginScreenState extends State<LoginScreen> {
   }
 
   Future<void> _login() async {
+    if (_loading) return;
+    final email = _emailCtrl.text.trim();
+    final pass  = _passCtrl.text.trim();
+    if (email.isEmpty || pass.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Please enter email and password')));
+      return;
+    }
+    setState(() => _loading = true);
     try {
-      await _auth.signInWithEmailAndPassword(
-        email: _emailCtrl.text.trim(),
-        password: _passCtrl.text.trim(),
-      );
-      // AuthWrapper listens to authStateChanges and routes to /home or /home-setup
+      await _auth.signInWithEmailAndPassword(email: email, password: pass);
+      // AuthWrapper handles navigation via authStateChanges
+      // If not navigated within 5s, reset loading so user can retry
+      await Future.delayed(const Duration(seconds: 5));
+      if (mounted) setState(() => _loading = false);
     } on FirebaseAuthException catch (e) {
       String message = 'Login failed';
-      if (e.code == 'user-not-found') message = 'No user found with this email';
-      if (e.code == 'wrong-password') message = 'Incorrect password';
+      if (e.code == 'user-not-found')    message = 'No user found with this email';
+      if (e.code == 'wrong-password')    message = 'Incorrect password';
+      if (e.code == 'invalid-credential') message = 'Invalid email or password';
+      if (e.code == 'invalid-email')     message = 'Invalid email address';
       if (!mounted) return;
+      setState(() => _loading = false);
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _loading = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Login failed: $e')));
     }
   }
 
@@ -132,7 +150,9 @@ class _LoginScreenState extends State<LoginScreen> {
                 ],
               ),
               const SizedBox(height: 28),
-              GradientButton(text: 'Login', onPressed: _login, height: 52),
+              _loading
+                  ? const Center(child: CircularProgressIndicator())
+                  : GradientButton(text: 'Login', onPressed: _login, height: 52),
               const SizedBox(height: 16),
               Center(
                 child: GestureDetector(

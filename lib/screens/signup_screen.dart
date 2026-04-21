@@ -9,7 +9,7 @@ class SignupScreen extends StatefulWidget {
 }
 
 class _SignupScreenState extends State<SignupScreen> {
-  bool _obscurePass = true, _obscureConfirm = true, _accepted = false;
+  bool _obscurePass = true, _obscureConfirm = true, _accepted = false, _loading = false;
   final _emailCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
   final _confirmCtrl = TextEditingController();
@@ -23,31 +23,44 @@ class _SignupScreenState extends State<SignupScreen> {
   }
 
   Future<void> _signup() async {
+    if (_loading) return;
     if (!_accepted) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Please accept the terms and policy')),
-      );
+        const SnackBar(content: Text('Please accept the terms and policy')));
       return;
     }
     if (_passCtrl.text.trim() != _confirmCtrl.text.trim()) {
       ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('Passwords do not match')),
-      );
+        const SnackBar(content: Text('Passwords do not match')));
       return;
     }
+    if (_emailCtrl.text.trim().isEmpty || _passCtrl.text.trim().isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Please fill in all fields')));
+      return;
+    }
+    setState(() => _loading = true);
     try {
       await FirebaseAuth.instance.createUserWithEmailAndPassword(
         email: _emailCtrl.text.trim(),
         password: _passCtrl.text.trim(),
       );
-      // AuthWrapper listens to authStateChanges and routes to /home or /home-setup
+      // AuthWrapper handles navigation — reset after 5s if not navigated
+      await Future.delayed(const Duration(seconds: 5));
+      if (mounted) setState(() => _loading = false);
     } on FirebaseAuthException catch (e) {
       String message = 'Signup failed';
       if (e.code == 'email-already-in-use') message = 'Email already in use';
-      if (e.code == 'weak-password') message = 'Password is too weak';
-      if (e.code == 'invalid-email') message = 'Invalid email address';
+      if (e.code == 'weak-password')        message = 'Password is too weak (min 6 chars)';
+      if (e.code == 'invalid-email')        message = 'Invalid email address';
       if (!mounted) return;
+      setState(() => _loading = false);
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(message)));
+    } catch (e) {
+      if (!mounted) return;
+      setState(() => _loading = false);
+      ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Signup failed: $e')));
     }
   }
 
@@ -78,7 +91,9 @@ class _SignupScreenState extends State<SignupScreen> {
               const Text('I accept the policy and terms.', style: TextStyle(color: Color(0xFF888888), fontSize: 13)),
             ]),
             const SizedBox(height: 24),
-            GradientButton(text: 'Continue', onPressed: _signup, height: 52),
+            _loading
+                ? const Center(child: CircularProgressIndicator())
+                : GradientButton(text: 'Continue', onPressed: _signup, height: 52),
             const SizedBox(height: 14),
             Center(child: GestureDetector(
               onTap: () => Navigator.pop(context),
