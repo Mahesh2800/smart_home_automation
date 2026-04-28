@@ -469,10 +469,25 @@ class AppStore {
   }
 
   Future<void> startRealtime(String uid) async {
-    await _mqtt.connectForUser(uid, homeId: homeId);
+    _mqttRetryTimer?.cancel();
+    _mqttRetryTimer = null;
+    try {
+      await _mqtt.connectForUser(uid, homeId: homeId);
+    } catch (e) {
+      debugPrint('MQTT initial connect failed: $e');
+    }
+    _mqttRetryTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (!_mqtt.isConnected && !_mqtt.isConnecting) {
+        _ensureRealtimeConnected();
+      }
+    });
   }
 
+  Timer? _mqttRetryTimer;
+
   Future<void> stopRealtime() async {
+    _mqttRetryTimer?.cancel();
+    _mqttRetryTimer = null;
     await _mqtt.disconnect();
   }
 
@@ -1240,12 +1255,12 @@ class AppStore {
 
   Future<void> _ensureRealtimeConnected() async {
     if (_mqtt.isConnected) return;
+    if (_mqtt.isConnecting) return;
     final uid = FirebaseAuth.instance.currentUser?.uid;
     if (uid == null || uid.trim().isEmpty) return;
-    // Don't attempt if already connecting
-    if (_mqtt.isConnecting) return;
     try {
-      await _mqtt.connectForUser(uid, homeId: homeId);
+      await _mqtt.connectForUser(uid, homeId: homeId)
+          .timeout(const Duration(seconds: 20));
     } catch (e) {
       debugPrint('MQTT ensure connect failed: $e');
     }

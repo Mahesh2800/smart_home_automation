@@ -36,10 +36,7 @@ class _LoginScreenState extends State<LoginScreen> {
     setState(() => _loading = true);
     try {
       await _auth.signInWithEmailAndPassword(email: email, password: pass);
-      // AuthWrapper handles navigation via authStateChanges
-      // If not navigated within 5s, reset loading so user can retry
-      await Future.delayed(const Duration(seconds: 5));
-      if (mounted) setState(() => _loading = false);
+      // AuthWrapper handles navigation via authStateChanges — do nothing here
     } on FirebaseAuthException catch (e) {
       String message = 'Login failed';
       if (e.code == 'user-not-found')    message = 'No user found with this email';

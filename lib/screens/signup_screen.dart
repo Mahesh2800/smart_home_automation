@@ -45,9 +45,7 @@ class _SignupScreenState extends State<SignupScreen> {
         email: _emailCtrl.text.trim(),
         password: _passCtrl.text.trim(),
       );
-      // AuthWrapper handles navigation — reset after 5s if not navigated
-      await Future.delayed(const Duration(seconds: 5));
-      if (mounted) setState(() => _loading = false);
+      // AuthWrapper handles navigation — do nothing here
     } on FirebaseAuthException catch (e) {
       String message = 'Signup failed';
       if (e.code == 'email-already-in-use') message = 'Email already in use';

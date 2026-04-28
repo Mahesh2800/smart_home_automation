@@ -1,11 +1,9 @@
 import 'dart:convert';
 
-import 'package:firebase_auth/firebase_auth.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_blue_plus/flutter_blue_plus.dart';
 
 import '../constants/app_constants.dart';
-import '../models/app_store.dart';
 
 class AddChannelWifiArgs {
   final BluetoothDevice device;
@@ -29,10 +27,6 @@ class AddChannelWifiScreen extends StatefulWidget {
 }
 
 class _AddChannelWifiScreenState extends State<AddChannelWifiScreen> {
-  static const String _mqttHost = 'test.mosquitto.org';
-  static const int    _mqttPort = 1883;
-  static const String _mqttRoot = 'iot_home';
-
   final _ssidCtrl = TextEditingController();
   final _passCtrl = TextEditingController();
 
@@ -102,28 +96,19 @@ class _AddChannelWifiScreenState extends State<AddChannelWifiScreen> {
       return;
     }
 
-    final uid = FirebaseAuth.instance.currentUser?.uid;
-    if (uid == null) {
-      _showSnack('Not logged in.', Colors.red);
-      return;
-    }
-    final topicId = AppStore.instance.homeId ?? uid;
+    // Firmware password = last 4 chars of WiFi MAC
+    // WiFi MAC = BLE MAC - 1 on this ESP32 chip
+    // So last 4 of WiFi MAC = last 4 of (BLE MAC - 1)
+    final bleMacHex = _device!.remoteId.str.toUpperCase().replaceAll(':', '').replaceAll('-', '');
+    final bleMacInt = int.tryParse(bleMacHex, radix: 16) ?? 0;
+    final wifiMacHex = (bleMacInt - 1).toRadixString(16).toUpperCase().padLeft(12, '0');
+    final blePassword = wifiMacHex.substring(wifiMacHex.length - 4);
 
-    // Build the full queue of BLE commands to send in order
     final queue = [
-      ('WiFi SSID',        'SSID:$ssid\r\n'),
-      ('WiFi Password',    'PASS:$pass\r\n'),
-      ('MQTT Host',        'MQTT_HOST:$_mqttHost\r\n'),
-      ('MQTT Port',        'MQTT_PORT:$_mqttPort\r\n'),
-      ('MQTT UID',         'MQTT_UID:$topicId\r\n'),
-      ('MQTT Root',        'MQTT_ROOT:$_mqttRoot\r\n'),
-      ('CMD Channel Topic','MQTT_TOPIC_CMD_CHANNEL:$_mqttRoot/$topicId/cmd/channel\r\n'),
-      ('CMD Device Topic', 'MQTT_TOPIC_CMD_DEVICE:$_mqttRoot/$topicId/cmd/device\r\n'),
-      ('State Channel',    'MQTT_TOPIC_STATE_CHANNEL:$_mqttRoot/$topicId/state/channel\r\n'),
-      ('State Device',     'MQTT_TOPIC_STATE_DEVICE:$_mqttRoot/$topicId/state/device\r\n'),
-      ('Telemetry Topic',  'MQTT_TOPIC_TELEMETRY:$_mqttRoot/$topicId/state/telemetry\r\n'),
-      ('ACK Topic',        'MQTT_TOPIC_ACK:$_mqttRoot/$topicId/ack\r\n'),
-      ('Connect',          'CONNECT\r\n'),
+      ('Password',     '$blePassword\r\n'),
+      ('WiFi SSID',    'SSID:$ssid\r\n'),
+      ('WiFi Password','PASS:$pass\r\n'),
+      ('Connect',      'CONNECT\r\n'),
     ];
 
     setState(() { _isSending = true; _statusText = 'Starting…'; });

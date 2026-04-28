@@ -13,60 +13,64 @@ enum MqttInboundType {
   ack,
 }
 
+class _MqttBrokerEndpoint {
+  final String label;
+  final String host;
+  final int port;
+  final bool useWebSocket;
+
+  const _MqttBrokerEndpoint({
+    required this.label,
+    required this.host,
+    required this.port,
+    this.useWebSocket = false,
+  });
+}
+
 class MqttInboundEvent {
   final MqttInboundType type;
   final Map<String, dynamic> payload;
   const MqttInboundEvent({required this.type, required this.payload});
 }
 
-class _BrokerConfig {
-  final String host;
-  final int port;
-  final bool useWebSocket;
-  const _BrokerConfig(this.host, this.port, {this.useWebSocket = false});
-}
-
 class MqttService {
   MqttService._();
   static final MqttService instance = MqttService._();
 
-  static const List<_BrokerConfig> _brokers = [
-    _BrokerConfig('test.mosquitto.org', 1883, useWebSocket: false),
-    _BrokerConfig('test.mosquitto.org', 8080, useWebSocket: true),
-  ];
+  static const String _brokerHost = 'broker.emqx.io';
+  static const int _brokerPort = 1883;
+  static const String _brokerHostWs = 'broker.emqx.io';
+  static const int _brokerPortWs = 8083;
+  static const int _brokerPortWss = 8084;
+  static const String _mqttUser = 'ApsisSmartHome';
+  static const String _mqttPass = 'Apsis1234';
 
-  // Firmware uses MAC-based topics: {MAC}/cmd and {MAC}/status
-  // MAC is stored as "C8:47:8C:42:88:48" in Firestore
-  // Topic uses MAC with colons: "C8:47:8C:42:88:48/cmd"
-  static String cmdTopic(String mac)    => '$mac/cmd';
+  static String cmdTopic(String mac) => '$mac/cmd';
   static String statusTopic(String mac) => '$mac/status';
 
-  // Registered device MACs for this home — set after loading from Firestore
+  // Registered device MACs for this home
   final Set<String> _registeredMacs = {};
 
   void setRegisteredMacs(List<String> macs) {
     _registeredMacs.clear();
-    // For each stored MAC, add all variants (WiFi MAC could be BLE MAC ±2)
-    // This ensures we subscribe/publish to the correct topic regardless of
-    // whether the WiFi MAC or BLE MAC was stored during provisioning
     for (final mac in macs) {
-      final normalized = mac.toUpperCase().replaceAll(':', '').replaceAll('-', '');
+      final normalized =
+          mac.toUpperCase().replaceAll(':', '').replaceAll('-', '');
       final base = int.tryParse(normalized, radix: 16);
       if (base != null) {
         for (final offset in [-2, -1, 0, 1, 2]) {
-          final variant = (base + offset)
-              .toRadixString(16).toUpperCase().padLeft(12, '0');
-          // Format as colon MAC
-          final colonMac = '${variant.substring(0,2)}:${variant.substring(2,4)}:'
-              '${variant.substring(4,6)}:${variant.substring(6,8)}:'
-              '${variant.substring(8,10)}:${variant.substring(10,12)}';
+          final variant =
+              (base + offset).toRadixString(16).toUpperCase().padLeft(12, '0');
+          final colonMac =
+              '${variant.substring(0, 2)}:${variant.substring(2, 4)}:'
+              '${variant.substring(4, 6)}:${variant.substring(6, 8)}:'
+              '${variant.substring(8, 10)}:${variant.substring(10, 12)}';
           _registeredMacs.add(colonMac);
         }
       } else {
         _registeredMacs.add(mac.toUpperCase());
       }
     }
-    // Re-subscribe if already connected
     if (isConnected) _subscribeTopics();
   }
 
@@ -76,9 +80,8 @@ class MqttService {
   MqttServerClient? _client;
   String? _uid;
   bool _connecting = false;
-  Future<void>? _connectFuture; // single in-flight connection future
+  Future<void>? _connectFuture;
 
-  // Track plug states per channel: channelName -> [plug1, plug2, plug3, plug4]
   final Map<String, List<bool>> _plugStates = {};
 
   Stream<MqttInboundEvent> get events => _eventsCtrl.stream;
@@ -92,7 +95,6 @@ class MqttService {
     final topicId = homeId ?? uid;
     if (isConnected && _uid == topicId) return;
 
-    // If a connection is already in flight, wait for it then return
     if (_connectFuture != null) {
       await _connectFuture!.catchError((_) {});
       return;
@@ -111,40 +113,73 @@ class MqttService {
     _client?.disconnect();
     _client = null;
 
-    final safeId = topicId
-        .replaceAll(RegExp(r'[^a-zA-Z0-9_\-]'), '')
-        .substring(0, topicId.replaceAll(RegExp(r'[^a-zA-Z0-9_\-]'), '').length.clamp(0, 15));
-    final clientId = 'fl_${safeId}_${DateTime.now().millisecondsSinceEpoch}';
-
+    final clientId = 'flutter_${DateTime.now().millisecondsSinceEpoch}';
     debugPrint('MQTT attempting connect, clientId=$clientId topicId=$topicId');
 
-    for (final broker in _brokers) {
-      debugPrint('MQTT trying ${broker.host}:${broker.port} ws=${broker.useWebSocket}');
-      final host = broker.useWebSocket ? 'ws://${broker.host}' : broker.host;
-      final c = MqttServerClient.withPort(host, clientId, broker.port);
+    // Try TCP first, then WebSocket fallbacks. mqtt_client expects a full
+    // websocket URI, including the /mqtt path used by EMQX public broker.
+    const attempts = [
+      _MqttBrokerEndpoint(
+        label: 'tcp',
+        host: _brokerHost,
+        port: _brokerPort,
+      ),
+      _MqttBrokerEndpoint(
+        label: 'ws',
+        host: 'ws://$_brokerHostWs/mqtt',
+        port: _brokerPortWs,
+        useWebSocket: true,
+      ),
+      _MqttBrokerEndpoint(
+        label: 'wss',
+        host: 'wss://$_brokerHostWs/mqtt',
+        port: _brokerPortWss,
+        useWebSocket: true,
+      ),
+    ];
+
+    for (final endpoint in attempts) {
+      debugPrint(
+        'MQTT trying ${endpoint.label} ${endpoint.host}:${endpoint.port}',
+      );
+      final c = MqttServerClient.withPort(
+        endpoint.host,
+        clientId,
+        endpoint.port,
+        maxConnectionAttempts: 1,
+      );
       c.logging(on: false);
-      c.useWebSocket = broker.useWebSocket;
+      c.setProtocolV311();
+      c.useWebSocket = endpoint.useWebSocket;
+      if (endpoint.useWebSocket) {
+        c.websocketProtocols = MqttClientConstants.protocolsSingleDefault;
+      }
       c.keepAlivePeriod = 20;
-      c.connectTimeoutPeriod = 8000;
+      c.connectTimeoutPeriod = 5000;
       c.autoReconnect = false;
       c.onDisconnected = _onDisconnected;
       c.onConnected = _onConnected;
       c.connectionMessage = MqttConnectMessage()
           .withClientIdentifier(clientId)
-          .startClean()
-          .withWillQos(MqttQos.atLeastOnce);
+          .authenticateAs(_mqttUser, _mqttPass)
+          .startClean();
 
       try {
         final status = await c.connect();
-        debugPrint('MQTT connect status: ${status?.state} returnCode: ${status?.returnCode}');
+        debugPrint(
+          'MQTT connect status: ${status?.state} '
+          'returnCode: ${status?.returnCode}',
+        );
       } catch (e) {
-        debugPrint('MQTT connect exception on ${broker.host}: $e');
-        c.disconnect();
+        debugPrint('MQTT connect exception on ${endpoint.label}: $e');
+        try {
+          c.disconnect();
+        } catch (_) {}
         continue;
       }
 
       if (c.connectionStatus?.state == MqttConnectionState.connected) {
-        debugPrint('MQTT connected to ${broker.host}:${broker.port}');
+        debugPrint('MQTT connected to ${endpoint.label}');
         _uid = topicId;
         _client = c;
         _connecting = false;
@@ -153,8 +188,14 @@ class MqttService {
         return;
       }
 
-      debugPrint('MQTT not connected on ${broker.host}, state=${c.connectionStatus?.state}');
-      c.disconnect();
+      debugPrint(
+        'MQTT not connected on ${endpoint.label}, '
+        'state=${c.connectionStatus?.state} '
+        'returnCode=${c.connectionStatus?.returnCode}',
+      );
+      try {
+        c.disconnect();
+      } catch (_) {}
     }
 
     _connecting = false;
@@ -169,7 +210,6 @@ class MqttService {
     _uid = null;
   }
 
-  // Sync plug states from known device list (call before publishing to ensure accurate *XXXX# command)
   void syncPlugStates(String channelName, List<DeviceItem> devices) {
     final states = List<bool>.filled(4, false);
     for (final d in devices) {
@@ -179,8 +219,6 @@ class MqttService {
     _plugStates[channelName] = states;
   }
 
-  // Build the 4-digit command string for a channel — * prefix required by ESP32
-  // e.g. plug 1 ON, rest OFF = "*1000"
   String _buildPlugCommand(String channelName, String plug, bool isOn) {
     final states = _plugStates[channelName] ?? [false, false, false, false];
     final plugIndex = _plugIndex(plug);
@@ -189,7 +227,6 @@ class MqttService {
     return '*${states.map((s) => s ? "1" : "0").join()}#';
   }
 
-  // Build command string for entire channel on/off
   String _buildChannelCommand(String channelName, bool isOn) {
     final states = List<bool>.filled(4, isOn);
     _plugStates[channelName] = states;
@@ -197,7 +234,6 @@ class MqttService {
   }
 
   int _plugIndex(String plug) {
-    // "Plug 1" -> 0, "Plug 2" -> 1, etc.
     final match = RegExp(r'\d+').firstMatch(plug);
     if (match == null) return 0;
     return (int.tryParse(match.group(0) ?? '1') ?? 1) - 1;
@@ -211,8 +247,9 @@ class MqttService {
     if (!await _ensureConnected()) return false;
     final cmd = _buildChannelCommand(channelName, isOn);
     try {
-      final topic = _resolveCmdTopic(mac);
-      _publishRaw(topic, cmd);
+      for (final topic in _resolveCmdTopics(mac)) {
+        _publishRaw(topic, cmd);
+      }
       return true;
     } catch (e) {
       debugPrint('MQTT publish channel failed: $e');
@@ -230,8 +267,9 @@ class MqttService {
     if (!await _ensureConnected()) return false;
     final cmd = _buildPlugCommand(channelName, plug, isOn);
     try {
-      final topic = _resolveCmdTopic(mac);
-      _publishRaw(topic, cmd);
+      for (final topic in _resolveCmdTopics(mac)) {
+        _publishRaw(topic, cmd);
+      }
       return true;
     } catch (e) {
       debugPrint('MQTT publish device failed: $e');
@@ -239,35 +277,33 @@ class MqttService {
     }
   }
 
-  // Resolve the correct command topic
-  // Firmware subscribes to WiFi MAC / cmd
-  // WiFi MAC = BLE MAC - 1 (on this ESP32 chip variant)
-  // We subtract 1 from stored MAC to get WiFi MAC
-  String _resolveCmdTopic(String? mac) {
-    final baseMac = mac ?? (_registeredMacs.isNotEmpty
-        ? _registeredMacs.first
-        : null);
-    if (baseMac == null) return 'AWB_SMSW/cmd'; // fallback
+  List<String> _resolveCmdTopics(String? mac) {
+    final baseMac =
+        mac ?? (_registeredMacs.isNotEmpty ? _registeredMacs.first : null);
+    if (baseMac == null) return ['AWB_SMSW/cmd'];
 
-    // Convert to int, subtract 1 to get WiFi MAC from BLE MAC
-    final normalized = baseMac.toUpperCase().replaceAll(':', '').replaceAll('-', '');
+    final normalized =
+        baseMac.toUpperCase().replaceAll(':', '').replaceAll('-', '');
     final base = int.tryParse(normalized, radix: 16);
-    if (base == null) return cmdTopic(baseMac);
+    if (base == null) return [cmdTopic(baseMac)];
 
-    // WiFi MAC = stored MAC - 1 (BLE MAC offset on this chip)
-    final wifiMacHex = (base - 1).toRadixString(16).toUpperCase().padLeft(12, '0');
-    final wifiMac = '${wifiMacHex.substring(0,2)}:${wifiMacHex.substring(2,4)}:'
-        '${wifiMacHex.substring(4,6)}:${wifiMacHex.substring(6,8)}:'
-        '${wifiMacHex.substring(8,10)}:${wifiMacHex.substring(10,12)}';
-    return cmdTopic(wifiMac);
+    final topics = <String>{};
+    for (final offset in [0, -1, 1, -2, 2]) {
+      final macHex =
+          (base + offset).toRadixString(16).toUpperCase().padLeft(12, '0');
+      final topicMac = '${macHex.substring(0, 2)}:${macHex.substring(2, 4)}:'
+          '${macHex.substring(4, 6)}:${macHex.substring(6, 8)}:'
+          '${macHex.substring(8, 10)}:${macHex.substring(10, 12)}';
+      topics.add(cmdTopic(topicMac));
+    }
+    return topics.toList(growable: false);
   }
 
   void _subscribeTopics() {
     if (!isConnected) return;
     if (_registeredMacs.isEmpty) {
-      // Fallback wildcard subscription until MACs are loaded
       _client!.subscribe('+/status', MqttQos.atMostOnce);
-      debugPrint('MQTT subscribed to +/status (wildcard, no MACs yet)');
+      debugPrint('MQTT subscribed to +/status (wildcard)');
     } else {
       for (final mac in _registeredMacs) {
         final topic = statusTopic(mac);
@@ -287,18 +323,29 @@ class MqttService {
   void _onMessage(List<MqttReceivedMessage<MqttMessage>> messages) {
     for (final msg in messages) {
       final rec = msg.payload as MqttPublishMessage;
-      final raw = MqttPublishPayload.bytesToStringAsString(rec.payload.message).trim();
+      final raw =
+          MqttPublishPayload.bytesToStringAsString(rec.payload.message).trim();
       debugPrint('MQTT << ${msg.topic} : $raw');
 
-      // Extract MAC from topic: "C8:47:8C:42:88:48/status" → "C8:47:8C:42:88:48"
       String? topicMac;
       if (msg.topic.contains('/status')) {
         topicMac = msg.topic.split('/status').first.toUpperCase();
       }
 
-      // Firmware sends: *1010  (with or without trailing #)
-      // Strip * prefix and optional # suffix
-      final clean = raw.replaceAll(RegExp(r'^\*|#$'), '').trim();
+      // Firmware sends: "C8:47:8C:42:88:48,*1010#" (MAC,plugstate)
+      // or legacy: "*1010#"
+      String parseRaw = raw;
+      if (raw.contains(',')) {
+        final parts = raw.split(',');
+        if (parts.length == 2) {
+          // MAC is in payload — use it to identify device
+          final payloadMac = parts[0].trim().toUpperCase();
+          topicMac ??= payloadMac;
+          parseRaw = parts[1].trim();
+        }
+      }
+
+      final clean = parseRaw.replaceAll(RegExp(r'^\*|#$'), '').trim();
       if (RegExp(r'^[01]{4}$').hasMatch(clean)) {
         _eventsCtrl.add(MqttInboundEvent(
           type: MqttInboundType.deviceState,
@@ -314,7 +361,6 @@ class MqttService {
         return;
       }
 
-      // JSON format
       try {
         final decoded = _safeJson(raw);
         if (decoded != null) {
@@ -345,7 +391,7 @@ class MqttService {
     final topicId = _uid;
     if (topicId == null) return false;
     try {
-      await connectForUser(topicId).timeout(const Duration(seconds: 5));
+      await connectForUser(topicId).timeout(const Duration(seconds: 18));
       return isConnected;
     } catch (e) {
       debugPrint('MQTT reconnect failed: $e');
@@ -354,5 +400,6 @@ class MqttService {
   }
 
   void _onConnected() => debugPrint('MQTT connected callback fired');
-  void _onDisconnected() => debugPrint('MQTT disconnected, state=${_client?.connectionStatus?.state}');
+  void _onDisconnected() => debugPrint(
+      'MQTT disconnected, state=${_client?.connectionStatus?.state}');
 }
